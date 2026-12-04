@@ -43,7 +43,7 @@ Anima and SDXL images match ROCm's as closely as the 0.3.0 release's do (31–41
 
 ## Build
 
-Linux, Python 3.12. You need the Vulkan headers and loader, a C++20 compiler and [Slang](https://github.com/shader-slang/slang/releases) (`slangc` on `PATH`; tested with 2026.10.2), as in the upstream [Building from source](README.md#building-from-source).
+Linux (Windows: see below), Python 3.12. You need the Vulkan headers and loader, a C++20 compiler and [Slang](https://github.com/shader-slang/slang/releases) (`slangc` on `PATH`; tested with 2026.10.2), as in the upstream [Building from source](README.md#building-from-source).
 
 ```bash
 git clone --recursive -b rdna2/combined https://github.com/998998p-netizen/torchvulkan
@@ -55,6 +55,31 @@ python -c "import torch, torchvulkan; print(torch.ones(2, device='vulkan') * 2)"
 ```
 
 PyTorch must be the CPU build: torchvulkan supplies the GPU. Install torchvision from the same index, or ComfyUI's requirements may pull a CUDA build from PyPI.
+
+### Windows
+
+These steps are from [xpnrt](https://www.reddit.com/user/xpnrt/), who built and tested the branch on an RX 6800 under Windows. Install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) (they used 1.4.363.1; it includes `slangc`) and [Visual Studio Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe) with "Desktop development with C++". Then, in a command prompt, from the folder where you want ComfyUI:
+
+```bat
+git clone https://github.com/Comfy-Org/ComfyUI
+cd ComfyUI
+python -m venv venv
+venv\scripts\activate
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
+pip install scikit-build-core setuptools_scm ninja
+git clone --recursive -b rdna2/combined https://github.com/998998p-netizen/torchvulkan
+set "VULKAN_SDK=C:\VulkanSDK\1.4.363.1"
+set "PATH=%VULKAN_SDK%\Bin;%PATH%"
+pip install --no-build-isolation ./torchvulkan
+python -c "import torch, torchvulkan; print(torch.ones(2, device='vulkan') * 2)"
+pip install -r requirements.txt
+git apply .\torchvulkan\rdna2\comfyui-vulkan-device.patch
+copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_linear_fix.py custom_nodes\
+python main.py
+```
+
+Change the SDK path to where you installed it. The torchvulkan build takes a long time.
 
 ## ComfyUI
 
@@ -76,7 +101,8 @@ The first run of each model is slow while kernels are tuned. Results are cached 
 
 - fp32 convolutions (SDXL VAE decode) run ~2.5× slower than MIOpen.
 - `F.linear` on ComfyUI's weights still needs the custom node above.
-- Tested on one card (RX 6900 XT) and one driver (Mesa 26.3.1 RADV). A Reddit user built it on Windows and reported Anima on par with ROCm there; Windows uses AMD's own Vulkan driver. #94 was also tested by its author on an RX 6800 XT, under Windows and RADV.
+- Tested here on one card (RX 6900 XT) and one driver (Mesa 26.3.1 RADV). xpnrt's results on an RX 6800 under Windows (AMD's own Vulkan driver), Anima, 30 steps, warm: 1.94 s/it at 832×1216 and 3.58 at 1024×1536 on this branch, against 2.00 and 3.41 with [patientx's comfyui-rocm](https://github.com/patientx-cfz/comfyui-rocm). So on Windows, torchvulkan is even with a tuned ROCm build. The gap on Linux is against the official PyTorch ROCm wheels, which lack fast attention for gfx1030.
+- The ComfyUI side is a minimal patch: no dynamic VRAM management, no int8 model loading, no comfy-kitchen kernels, and only PyTorch or split attention (PyTorch attention runs torchvulkan's fused kernel). Fuller integration is what [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681) is for. #94 was also tested by its author on an RX 6800 XT, under Windows and RADV.
 
 ## Credits
 
@@ -86,6 +112,7 @@ The first run of each model is slow while kernels are tuned. Results are cached 
 - **Valve and the Mesa RADV/ACO developers**, for the driver and for `VK_VALVE_shader_mixed_float_dot_product`, which #94 uses.
 - **[Slang](https://github.com/shader-slang/slang)**, the shader compiler torchvulkan builds with.
 - **[softcookiepp](https://github.com/softcookiepp)**, for [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), which brings torchvulkan into ComfyUI upstream.
+- **xpnrt** (Reddit), for the Windows build steps and RX 6800 results.
 - **PoizoneHelp** (Reddit) and **[misakaai-dev](https://github.com/misakaai-dev)**, for questioning the ROCm baseline, which corrected the Wan result.
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** and its contributors. The device patch follows ComfyUI's existing XPU/NPU/MLU backends.
 - **[city96](https://github.com/city96/ComfyUI-GGUF)** (ComfyUI-GGUF, used for Wan) and **[calcuis](https://github.com/calcuis/gguf)** (gguf, used for Krea 2).
