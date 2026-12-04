@@ -4,16 +4,18 @@ This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan v0.
 
 RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the models below.
 
+This branch, the guide, and PRs #116–#119 were written by Claude Code (Anthropic's AI coding agent), working at this fork owner's suggestion on their RX 6900 XT. They chose what to test and approved what to publish. The other changes are other people's work, credited below.
+
 ## What's in it
 
 | PR | Author | What it does |
 | --- | --- | --- |
 | [#94](https://github.com/zainsharief/torchvulkan/pull/94) | pdale-boop | float16 matmul and attention on RDNA2's packed `v_dot2` instructions. This is most of the speedup. |
 | [#93](https://github.com/zainsharief/torchvulkan/pull/93) | hartmark | Faster group norm and nearest upsampling (VAE decoders) |
-| [#116](https://github.com/zainsharief/torchvulkan/pull/116) | 998998p-netizen | Tiled kernel for transposing copies (9 → 120 GB/s) |
-| [#117](https://github.com/zainsharief/torchvulkan/pull/117) | 998998p-netizen | Attention autotuning stays within VRAM (it could spill ~10 GB on the first run) |
-| [#118](https://github.com/zainsharief/torchvulkan/pull/118) | 998998p-netizen | Faster broadcast elementwise ops |
-| [#119](https://github.com/zainsharief/torchvulkan/pull/119) | 998998p-netizen | Past the VRAM budget, use system RAM instead of evicting other programs. **Without it, a model that fills VRAM can starve the desktop compositor** (garbled screen, sometimes a reboot). |
+| [#116](https://github.com/zainsharief/torchvulkan/pull/116) | Claude Code (this fork) | Tiled kernel for transposing copies (9 → 120 GB/s) |
+| [#117](https://github.com/zainsharief/torchvulkan/pull/117) | Claude Code (this fork) | Attention autotuning stays within VRAM (it could spill ~10 GB on the first run) |
+| [#118](https://github.com/zainsharief/torchvulkan/pull/118) | Claude Code (this fork) | Faster broadcast elementwise ops |
+| [#119](https://github.com/zainsharief/torchvulkan/pull/119) | Claude Code (this fork) | Past the VRAM budget, use system RAM instead of evicting other programs. **Without it, a model that fills VRAM can starve the desktop compositor** (garbled screen, sometimes a reboot). |
 
 The branch's merge commits are these PRs' current heads, unchanged.
 
@@ -71,5 +73,18 @@ The first run of each model is slow while kernels are tuned. Results are cached 
 - fp32 convolutions (SDXL VAE decode) run ~2.5× slower than MIOpen.
 - `F.linear` on ComfyUI's weights still needs the custom node above.
 - Tested on one card (RX 6900 XT) and one driver (Mesa 26.3.1 RADV). #94 was also tested by its author on an RX 6800 XT, under Windows and RADV.
+
+## Credits
+
+- **[zainsharief](https://github.com/zainsharief)** and torchvulkan's contributors, for the backend itself.
+- **[pdale-boop](https://github.com/pdale-boop)**, for #94's dot2 matmul and attention, which is most of the speedup here, and for the RDNA2 measurements in that PR.
+- **[hartmark](https://github.com/hartmark)**, for #93, and for the combined-branch idea (his `stack/combined`).
+- **Valve and the Mesa RADV/ACO developers**, for the driver and for `VK_VALVE_shader_mixed_float_dot_product`, which #94 uses.
+- **[Slang](https://github.com/shader-slang/slang)**, the shader compiler torchvulkan builds with.
+- **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** and its contributors. The device patch follows ComfyUI's existing XPU/NPU/MLU backends.
+- **[city96](https://github.com/city96/ComfyUI-GGUF)** (ComfyUI-GGUF, used for Wan) and **[calcuis](https://github.com/calcuis/gguf)** (gguf, used for Krea 2).
+- **[madebyollin](https://huggingface.co/madebyollin/sdxl-vae-fp16-fix)**, for the SDXL fp16-fix VAE.
+- The creators of the models tested: Wan 2.2, Krea 2, Flux 2 Klein (Black Forest Labs), SDXL (Stability AI), Anima, and the community finetunes and merges used here.
+- The PyTorch and ROCm teams, whose stack is the baseline everything here is measured against.
 
 Reports from other RX 6000 cards are welcome: open an issue on this fork with your card, driver and numbers.
