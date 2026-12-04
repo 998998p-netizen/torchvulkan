@@ -1,0 +1,152 @@
+# Patch for ComfyUI (https://github.com/comfyanonymous/ComfyUI), not for torchvulkan.
+# It registers torchvulkan's 'vulkan' device in comfy/model_management.py, alongside the XPU/NPU/MLU backends.
+# ComfyUI is GPL-3.0; this patch is offered under the same license. Apply from a ComfyUI checkout:
+#   git apply /path/to/torchvulkan/rdna2/comfyui-vulkan-device.patch
+# Tested on ComfyUI 5f0c464 and 46cae1d (2026-12-03).
+diff --git a/comfy/model_management.py b/comfy/model_management.py
+index 24d8604..1a0c163 100644
+--- a/comfy/model_management.py
++++ b/comfy/model_management.py
+@@ -135,6 +135,12 @@ try:
+ except:
+     mlu_available = False
+ 
++try:
++    import torchvulkan  # noqa: F401
++    vulkan_available = torchvulkan.is_available()
++except ImportError:
++    vulkan_available = False
++
+ try:
+     ixuca_available = hasattr(torch, "corex")
+ except:
+@@ -163,6 +169,9 @@ def is_mlu():
+         return True
+     return False
+ 
++def is_vulkan():
++    return cpu_state == CPUState.GPU and vulkan_available
++
+ def is_ixuca():
+     global ixuca_available
+     if ixuca_available:
+@@ -190,6 +199,8 @@ def get_torch_device():
+             return torch.device("npu", torch.npu.current_device())
+         elif is_mlu():
+             return torch.device("mlu", torch.mlu.current_device())
++        elif is_vulkan():
++            return torch.device("vulkan", torch.vulkan.current_device())
+         else:
+             return torch.device(torch.cuda.current_device())
+ 
+@@ -212,6 +223,9 @@ def get_all_torch_devices(exclude_current=False):
+         elif is_mlu():
+             for i in range(torch.mlu.device_count()):
+                 devices.append(torch.device("mlu", i))
++        elif is_vulkan():
++            for i in range(torch.vulkan.device_count()):
++                devices.append(torch.device("vulkan", i))
+         else:
+             # Fallback for unhandled GPU backends: at least
+             # report the current device so callers like unload_all_models()
+@@ -320,6 +334,12 @@ def get_total_memory(dev=None, torch_total_too=False):
+             _, mem_total_mlu = torch.mlu.mem_get_info(dev)
+             mem_total_torch = mem_reserved
+             mem_total = mem_total_mlu
++        elif is_vulkan():
++            stats = torch.vulkan.memory_stats(dev)
++            mem_reserved = stats['reserved_bytes.all.current']
++            _, mem_total_vulkan = torch.vulkan.mem_get_info(dev)
++            mem_total_torch = mem_reserved
++            mem_total = mem_total_vulkan
+         else:
+             stats = torch.cuda.memory_stats(dev)
+             mem_reserved = stats['reserved_bytes.all.current']
+@@ -468,7 +488,7 @@ try:
+         if torch_version_numeric[0] >= 2:
+             if ENABLE_PYTORCH_ATTENTION == False and args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
+                 ENABLE_PYTORCH_ATTENTION = True
+-    if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca():
++    if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca() or is_vulkan():
+         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
+             ENABLE_PYTORCH_ATTENTION = True
+ except:
+@@ -608,6 +628,8 @@ def get_torch_device_name(device):
+             return "{} {} : {}".format(device, torch.cuda.get_device_name(device), allocator_backend)
+         elif device.type == "xpu":
+             return "{} {}".format(device, torch.xpu.get_device_name(device))
++        elif device.type == "vulkan":
++            return "{} {}".format(device, torch.vulkan.get_device_name(device))
+         else:
+             return "{}".format(device.type)
+     elif is_intel_xpu():
+@@ -1865,6 +1887,8 @@ def xformers_enabled():
+         return False
+     if is_mlu():
+         return False
++    if is_vulkan():
++        return False
+     if is_ixuca():
+         return False
+     return XFORMERS_IS_AVAILABLE
+@@ -1900,6 +1924,8 @@ def pytorch_attention_flash_attention():
+             return True
+         if is_mlu():
+             return True
++        if is_vulkan():
++            return True
+         if is_amd():
+             return True #if you have pytorch attention enabled on AMD it probably supports at least mem efficient attention
+         if is_ixuca():
+@@ -1953,6 +1979,13 @@ def get_free_memory(dev=None, torch_free_too=False):
+             mem_free_mlu, _ = torch.mlu.mem_get_info(dev)
+             mem_free_torch = mem_reserved - mem_active
+             mem_free_total = mem_free_mlu + mem_free_torch
++        elif is_vulkan():
++            stats = torch.vulkan.memory_stats(dev)
++            mem_active = stats['active_bytes.all.current']
++            mem_reserved = stats['reserved_bytes.all.current']
++            mem_free_vulkan, _ = torch.vulkan.mem_get_info(dev)
++            mem_free_torch = mem_reserved - mem_active
++            mem_free_total = mem_free_vulkan + mem_free_torch
+         else:
+             stats = torch.cuda.memory_stats(dev)
+             mem_active = stats['active_bytes.all.current']
+@@ -2028,6 +2061,9 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
+     if is_mlu():
+         return True
+ 
++    if is_vulkan():
++        return True
++
+     if is_ixuca():
+         return True
+ 
+@@ -2088,6 +2124,9 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
+     if is_ascend_npu():
+         return True
+ 
++    if is_vulkan():
++        return False
++
+     if is_ixuca():
+         return True
+ 
+@@ -2236,6 +2275,8 @@ def synchronize():
+         torch.xpu.synchronize()
+     elif is_ascend_npu():
+         torch.npu.synchronize()
++    elif is_vulkan():
++        torch.vulkan.synchronize()
+     elif mps_mode():
+         torch.mps.synchronize()
+     elif torch.cuda.is_available():
+@@ -2254,6 +2295,8 @@ def soft_empty_cache(force=False):
+         torch.npu.empty_cache()
+     elif is_mlu():
+         torch.mlu.empty_cache()
++    elif is_vulkan():
++        torch.vulkan.empty_cache()
+     elif torch.cuda.is_available():
+         torch.cuda.synchronize()
+         torch.cuda.empty_cache()
