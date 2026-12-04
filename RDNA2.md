@@ -97,6 +97,18 @@ The first run of each model is slow while kernels are tuned. Results are cached 
 - **Krea 2 GGUF:** city96's ComfyUI-GGUF rejects the `krea2` architecture. [calcuis/gguf](https://github.com/calcuis/gguf)'s `LoaderGGUF` loads it.
 - **VRAM:** torchvulkan keeps freed memory cached up to its budget, so VRAM use looks high. With #119, overflow goes to system RAM (slower, but the desktop keeps working). Don't run models that nearly fill VRAM on builds without #119.
 
+## Other Vulkan options
+
+Measured on the same card, models, prompts, seeds and settings (warm runs, s/step):
+
+| | SDXL | Anima |
+| --- | --- | --- |
+| ComfyUI + this branch | **0.50** | **1.39** |
+| [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (Vulkan, release master-1195-f036d77) | 0.88, plus a 7.4 s VAE decode | 3.38 |
+| ComfyUI + [PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), same torchvulkan | 1.6–4.0 | not measured |
+
+stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on by itself, so that's its best case here; GGUF models (Krea 2, Wan) weren't tried. ComfyUI PR #17681 overestimates free VRAM, so ComfyUI keeps models loaded that don't fit and the overflow goes to system RAM; until that's fixed, use the patch in this guide.
+
 ## Known limits
 
 - fp32 convolutions (SDXL VAE decode) run ~2.5× slower than MIOpen.
