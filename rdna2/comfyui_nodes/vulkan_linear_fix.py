@@ -2,7 +2,7 @@
 #
 # F.linear computes x @ w.T. With ComfyUI's model weights on the vulkan device this still runs well below
 # x @ w with a contiguous weight (https://github.com/zainsharief/torchvulkan/issues/114): Anima 1024² is
-# ~1.7 s/step without this file and ~1.4 s/step with it on an RX 6900 XT with the rdna2/combined build.
+# ~1.7 s/step without this file and ~1.45 s/step with it on an RX 6900 XT with the rdna2/combined build.
 # It restrides each model parameter once so w.T is contiguous (same shape and values, column-major storage)
 # and runs mm/addmm on it. Only plain tensors on the vulkan device are rerouted; quantized tensor subclasses
 # (GGUF), CPU tensors and other devices use the stock op.

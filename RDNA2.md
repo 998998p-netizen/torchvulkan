@@ -1,10 +1,10 @@
 # torchvulkan for RDNA2 (RX 6000) image and video generation
 
-This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan v0.3.0 with six open pull requests merged, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. None of them is merged upstream yet. Use the official release if you want a supported build.
+This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of fe37a12, a few commits past v0.3.0) with six open pull requests and two fixes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. None of them is merged upstream yet. Use the official release if you want a supported build.
 
 RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the models below.
 
-This branch, the guide, and PRs #116–#119 were written by Claude Code (Anthropic's AI coding agent), working at this fork owner's suggestion on their RX 6900 XT. They chose what to test and approved what to publish. The other changes are other people's work, credited below.
+This branch, the guide, PRs #116–#119 and the two unsubmitted fixes were written by Claude Code (Anthropic's AI coding agent), working at this fork owner's suggestion on their RX 6900 XT. They chose what to test and approved what to publish. The other changes are other people's work, credited below.
 
 ## What's in it
 
@@ -16,8 +16,10 @@ This branch, the guide, and PRs #116–#119 were written by Claude Code (Anthrop
 | [#117](https://github.com/zainsharief/torchvulkan/pull/117) | Claude Code (this fork) | Attention autotuning stays within VRAM (it could spill ~10 GB on the first run) |
 | [#118](https://github.com/zainsharief/torchvulkan/pull/118) | Claude Code (this fork) | Faster broadcast elementwise ops |
 | [#119](https://github.com/zainsharief/torchvulkan/pull/119) | Claude Code (this fork) | Past the VRAM budget, use system RAM instead of evicting other programs. **Without it, a model that fills VRAM can starve the desktop compositor** (garbled screen, sometimes a reboot). |
+| [perf/simd-matmul-b-kmajor](https://github.com/998998p-netizen/torchvulkan/tree/perf/simd-matmul-b-kmajor) (not yet submitted) | Claude Code (this fork) | The SIMD matmul reads a transposed B (`x @ w.T`, the layout `F.linear` uses) along K instead of across it ([#114](https://github.com/zainsharief/torchvulkan/issues/114)) |
+| [perf/same-layout-copy](https://github.com/998998p-netizen/torchvulkan/tree/perf/same-layout-copy) (not yet submitted) | Claude Code (this fork) | Transposed and channels_last tensors copy between CPU and GPU as they are, instead of being transposed on one side and back on the other (0.7 → 10 GB/s up, 1.1 → 6 GB/s down; a video VAE's load and unload went from 3.5 to 0.7 s) |
 
-The branch's merge commits are these PRs' current heads, unchanged.
+The branch's merge commits are these PRs' and branches' current heads, unchanged.
 
 ## Results
 
@@ -25,21 +27,23 @@ RX 6900 XT (16 GB), Linux, Mesa 26.3.1 RADV. Same ComfyUI commit, workflows and 
 
 | Model | ROCm 7.14 | ROCm 10.0 | this branch | vs best ROCm |
 | --- | --- | --- | --- | --- |
-| Wan 2.2 I2V 14B, Q4_K_M GGUF, 480×480, 33 frames | 11.5 (split) | 11.2 (split) | **9.9** | 1.15× faster |
-| Anima, 1024², CFG 4 | 2.16–2.19 | 2.12 | **1.35–1.39** | 1.55× faster |
+| Wan 2.2 I2V 14B, Q4_K_M GGUF, 480×480, 33 frames | 11.5 (split) | 11.2 (split) | **9.3** | 1.2× faster |
+| Anima, 1024², CFG 4 | 2.16–2.19 | 2.12 | **1.42–1.46** | 1.45× faster ² |
 | Krea 2 Turbo, Q4_K_M GGUF, 1024², 8 steps | 6.3 | 6.4 | **5.1** | 1.2× faster |
-| SDXL (Illustrious checkpoint), 1024², CFG 6 | 0.51 | 0.56 | **0.50–0.55** | even ¹ |
-| Flux 2 Klein 9B, fp8, 1024², 4 steps | 3.4–3.75 | 3.85 | **3.23** | even |
+| SDXL (Illustrious checkpoint), 1024², CFG 6 | 0.51 | 0.56 | **0.47–0.48** | 1.07× faster ¹ |
+| Flux 2 Klein 9B, fp8, 1024², 4 steps | 3.4–3.75 | 3.85 | **3.1–3.4** | even |
 
 For comparison, torchvulkan 0.3.0 without these PRs: Wan 25.8, Anima 3.00, SDXL 1.12, Klein 12.3. Krea 2 wasn't measured on 0.3.0: it filled VRAM and crashed the desktop compositor, which is the bug #119 fixes.
 
 ¹ Per image, SDXL's fp32 VAE decode is ~1 s slower than ROCm's. With the fp16-fix VAE (see Tips below), a 10-step image takes 6.5 s.
 
+² An earlier version of this table showed 1.35–1.39 s/step (1.55×). That was measured with a lab-only RoPE node that this guide doesn't include; with the setup described below, Anima runs at 1.42–1.46 on this branch and its previous version alike.
+
 **ROCm attention modes.** On gfx1030, stock ComfyUI uses its sub-quadratic attention, because PyTorch has neither flash nor memory-efficient attention compiled for that GPU (in ROCm 7.14 or 10.0). That default is ROCm's fastest mode here for every model except Wan, where `--use-split-cross-attention` takes it from 20.6 to 11.5 s/step. `--use-pytorch-cross-attention` is slower on every model, and runs Wan out of memory. An earlier version of this table compared Wan against ROCm's default and showed 1.9×; thanks to PoizoneHelp on Reddit and misakaai-dev on [Discussion #122](https://github.com/zainsharief/torchvulkan/discussions/122) for catching it.
 
 **TunableOp** doesn't help on gfx1030. Its hipBLASLt candidates fail because hipBLASLt has no gfx1030 kernels. With `PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0`, SDXL tuned to 0.50 s/step against 0.51, and tuning Klein crashed the process with a GPU memory fault.
 
-Anima and SDXL images match ROCm's as closely as the 0.3.0 release's do (31–41 dB PSNR, same seeds); Wan frames match visually. `tests/test_pytorch_ops.py`: 5817 passed, 1 failed (`grid_sampler_2d` float64, which also fails on v0.3.0).
+Anima and SDXL images are 29–43 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. `tests/test_pytorch_ops.py`: 5817 passed, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main).
 
 ## Build
 
@@ -85,7 +89,7 @@ Change the SDK path to where you installed it. The torchvulkan build takes a lon
 
 1. Install ComfyUI's requirements into the same venv: `pip install -r requirements.txt`. torch and torchvision are already satisfied by the CPU builds above.
 2. Register the vulkan device. [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681) by softcookiepp would add this to ComfyUI itself; until it's merged, from your ComfyUI folder, `git apply /path/to/torchvulkan/rdna2/comfyui-vulkan-device.patch`. It is ~45 lines in `comfy/model_management.py` and applies to ComfyUI master as of 2026-12-03.
-3. Copy `rdna2/comfyui_nodes/vulkan_linear_fix.py` into `ComfyUI/custom_nodes/`. It works around a slow `F.linear` path that is still open upstream (Anima: 1.7 → 1.4 s/step).
+3. Copy `rdna2/comfyui_nodes/vulkan_linear_fix.py` into `ComfyUI/custom_nodes/`. It works around a slow `F.linear` path that is still open upstream (Anima: 1.7 → 1.45 s/step; images are pixel-identical with and without it).
 4. Start ComfyUI normally (`python main.py`). The log should say `Device: vulkan:0 AMD Radeon RX 6900 XT (RADV NAVI21)`.
 
 The first run of each model is slow while kernels are tuned. Results are cached in `~/.cache/torchvulkan`.
