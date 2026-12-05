@@ -2,7 +2,14 @@
 #include "shader.h"
 #include "autotuner.h"
 
+#include <chrono>
+#include <thread>
+
 static constexpr double VRAM_USAGE_LIMIT = 0.95;
+// how long releaseCachedBuffers waits for the kernel to finish releasing freed memory (it takes ~50 ms for 10 GB on an
+// RX 6900 XT), and how close to the pre-free budget counts as done, since other processes may allocate meanwhile
+static constexpr auto RELEASE_WAIT_LIMIT = std::chrono::milliseconds(500);
+static constexpr size_t RELEASE_WAIT_SLACK = 64ull << 20;
 
 void DeviceContext::flush()
 {
@@ -42,10 +49,30 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 
     if (freed) {
         held_budget.store(std::max(held_budget.load(), driver));
+        waitForReleasedMemory(driver, size);
         vmaSetCurrentFrameIndex(allocator, 0);
     }
 
     return size <= budget && memoryUsage() <= budget - size;
+}
+
+// radv lowers its budget as soon as buffers are freed, but raises it again only once the kernel has released their memory,
+// a little later. memoryBudget() holds the pre-free value meanwhile, so callers see the memory as free at once; but buffers
+// created before the kernel catches up can be placed in system memory (GTT) when VRAM looks full, and they stay there for
+// as long as VRAM stays full: a model loaded right after another is unloaded then runs with part of its weights read over
+// PCIe. So wait, briefly, until the driver's budget is back to its pre-free value, or the request fits within it.
+void DeviceContext::waitForReleasedMemory(size_t pre_free_budget, size_t size)
+{
+    size_t target = pre_free_budget > RELEASE_WAIT_SLACK ? pre_free_budget - RELEASE_WAIT_SLACK : 0;
+    auto deadline = std::chrono::steady_clock::now() + RELEASE_WAIT_LIMIT;
+    while (true) {
+        vmaSetCurrentFrameIndex(allocator, 0); // refreshes vma's copy of the driver budget
+        size_t driver = driverBudget();
+        if (driver >= target) return;
+        if (size != SIZE_MAX && driver >= size && memoryUsage() <= driver - size) return;
+        if (std::chrono::steady_clock::now() >= deadline) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 size_t DeviceContext::memoryUsage()
