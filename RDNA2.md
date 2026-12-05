@@ -111,6 +111,27 @@ Warm runs at 1024², dequantized int8 on both sides, s/step:
 
 On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% on Vulkan, and nothing is gained on ROCm. For Krea 2, the GGUF is faster on both. Z-Image is the one model here where ROCm finishes a whole image first (19.0 s vs 26.7 s for 8 steps, bf16): Vulkan's steps are faster, but its text-encoder, loading and VAE time outweigh them at 8 steps. The images match across backends (Z-Image 43 dB, Krea 2 24 dB, same picture). One SDXL int8 checkpoint gave black images (fp16) or noise (fp32) on both backends. Its scales look per-row but aren't marked as such, so it's probably the file, not the backend.
 
+## MiniMax H3 (video + audio): use ROCm
+
+MiniMax H3 runs on a 16 GB RX 6900 XT, but this is one model where ROCm is clearly faster. ComfyUI only allows bf16 or fp32 for it; RDNA2 has no bf16, so it computes in fp32, and torchvulkan's fp32 path is much slower than its fp16 one. Forcing fp16 overflows to NaN.
+
+Text-to-video with audio, 8 steps, CFG 1, single runs:
+
+| Clip | ROCm 7.14 | Vulkan |
+| --- | --- | --- |
+| 512×288, 39 frames (1.6 s) | **6.4 s/step, 74 s total** | 28.6 s/step, 290 s total |
+| 768×432, 124 frames (5.2 s) | **72 s/step, 10 min 24 s total** | not run |
+
+At 512×288 both produce the same video and audio. The 768×432 clip peaked at 16.3 GB of VRAM; ComfyUI moved part of the video VAE to system RAM to decode it.
+
+Files that fit 16 GB: ChrisColeTech's [MiniMax H3 turbo Q4_K_M GGUF](https://huggingface.co/ChrisColeTech/minimax-h3-turbo-GGUF) (11.4 GB, 8-step turbo merged in, no LoRA needed), the 32B Qwen3-VL text encoder as a Q2_K GGUF (~13 GB, it's offloaded before sampling), and the H3 video and audio VAEs. As of ComfyUI d88d77d this needs three workarounds:
+
+- The diffusion GGUF declares its architecture as `ltx2`, which city96's ComfyUI-GGUF rejects; add `"ltx2"` to `IMG_ARCH_LIST` in its `loader.py`.
+- ComfyUI's MiniMax code fails on this GGUF with `expected dtype c10::Half for 'weight' but got dtype float`, because the file stores the fp32 `adaln_t_table` as fp16. The fix is to cast it to fp32 in `comfy/ldm/minimax/model.py`: `cast_to(self.adaln_t_table, dtype=torch.float32, device=device)`.
+- The Q2_K text-encoder file has no GGUF metadata, so load it with calcuis' `gguf` node pack (`ClipLoaderGGUF`, type `minimax`). Its 5-D vision patch-embed weight arrives flattened to `[3456, 2, 16, 16]` and has to be reshaped to `[1152, 3, 2, 16, 16]`. Copy [`comfyui_nodes/gguf_clip_5d_fix.py`](comfyui_nodes/gguf_clip_5d_fix.py) into ComfyUI's `custom_nodes` and use its "GGUF CLIP Loader (5-D fix)" node instead.
+
+If you use an int8 H3 file on ROCm instead, it also needs the int8 fix in [ComfyUI#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) (see "int8 models").
+
 ## Other Vulkan options
 
 Measured on the same card, models, prompts, seeds and settings (warm runs, s/step):
