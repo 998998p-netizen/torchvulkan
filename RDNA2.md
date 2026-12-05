@@ -111,24 +111,25 @@ Warm runs at 1024², dequantized int8 on both sides, s/step:
 
 On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% on Vulkan, and nothing is gained on ROCm. For Krea 2, the GGUF is faster on both. Z-Image is the one model here where ROCm finishes a whole image first (19.0 s vs 26.7 s for 8 steps, bf16): Vulkan's steps are faster, but its text-encoder, loading and VAE time outweigh them at 8 steps. The images match across backends (Z-Image 43 dB, Krea 2 24 dB, same picture). One SDXL int8 checkpoint gave black images (fp16) or noise (fp32) on both backends. Its scales look per-row but aren't marked as such, so it's probably the file, not the backend.
 
-## MiniMax H3 (video + audio): use ROCm
+## MiniMax H3 (video + audio)
 
-MiniMax H3 runs on a 16 GB RX 6900 XT, but this is one model where ROCm is clearly faster. ComfyUI only allows bf16 or fp32 for it; RDNA2 has no bf16, so it computes in fp32, and torchvulkan's fp32 path is much slower than its fp16 one. Forcing fp16 overflows to NaN.
+MiniMax H3 runs on a 16 GB RX 6900 XT. ComfyUI only allows bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32, where torchvulkan is much slower than in fp16. Plain fp16 overflows to NaN. [`comfyui_nodes/minimax_h3_fp16.py`](comfyui_nodes/minimax_h3_fp16.py) runs the four large linear layers of each block in fp16 and keeps the rest in fp32. Two of those layers exceed fp16's range, so their inputs are scaled down by a power of two first, which is exact. On Vulkan it also waits for the GPU after each block; without that, torchvulkan queues so far ahead that a 768×432 clip spills VRAM to system RAM and runs 2.7× slower ([#77](https://github.com/zainsharief/torchvulkan/issues/77)). With the node, this branch was faster than ROCm at both sizes tested. Start ComfyUI with `--reserve-vram 3`: without it, the first run spilled 7.5 GB to system RAM and ran at 6.9 s/step instead of 4.8.
 
-Text-to-video with audio, 8 steps, CFG 1, single runs:
+Text-to-video with audio, 8 steps, CFG 1, seconds per step:
 
-| Clip | ROCm 7.14 | Vulkan |
-| --- | --- | --- |
-| 512×288, 39 frames (1.6 s) | **6.4 s/step, 74 s total** | 28.6 s/step, 290 s total |
-| 768×432, 124 frames (5.2 s) | **72 s/step, 10 min 24 s total** | not run |
+| Clip | ROCm 7.14 | ROCm 7.14 + node | this branch + node | this branch, no node |
+| --- | --- | --- | --- | --- |
+| 512×288, 39 frames (1.6 s) | 5.37 | 5.25 | **4.85** | 28.6 |
+| 768×432, 65 frames (2.7 s) | 32.9 | 29.2 | **25.3** (2 steps) | not run |
 
-At 512×288 both produce the same video and audio. The 768×432 clip peaked at 16.3 GB of VRAM; ComfyUI moved part of the video VAE to system RAM to decode it.
+With the server kept running and only the seed changed, a 512×288 clip takes 48 s on this branch with the node, 50 s on ROCm. The node doesn't change the outputs' quality: video and audio are as clean as in fp32. Each run's take differs a little from fp32 (video PSNR 27–29 dB), but two fp32 runs with the same seed on ROCm also differ (36–38 dB). No value overflowed fp16 at 512×288 (39 and 97 frames) or 768×432; the scaled layers used at most 21% of the headroom the node allows. The node also works on ROCm, where it skips the per-block wait. A 768×432 clip with 124 frames (5.2 s) peaked at 16.3 GB of VRAM on ROCm without the node, and ComfyUI moved part of the video VAE to system RAM to decode it.
 
-Files that fit 16 GB: ChrisColeTech's [MiniMax H3 turbo Q4_K_M GGUF](https://huggingface.co/ChrisColeTech/minimax-h3-turbo-GGUF) (11.4 GB, 8-step turbo merged in, no LoRA needed), the 32B Qwen3-VL text encoder as a Q2_K GGUF (~13 GB, it's offloaded before sampling), and the H3 video and audio VAEs. As of ComfyUI d88d77d this needs three workarounds:
+Files that fit 16 GB: ChrisColeTech's [MiniMax H3 turbo Q4_K_M GGUF](https://huggingface.co/ChrisColeTech/minimax-h3-turbo-GGUF) (11.4 GB, 8-step turbo merged in, no LoRA needed), the 32B Qwen3-VL text encoder as a Q2_K GGUF (~13 GB, it's offloaded before sampling), and the H3 video and audio VAEs. As of ComfyUI d88d77d this needs three workarounds, plus the node for speed:
 
 - The diffusion GGUF declares its architecture as `ltx2`, which city96's ComfyUI-GGUF rejects; add `"ltx2"` to `IMG_ARCH_LIST` in its `loader.py`.
-- ComfyUI's MiniMax code fails on this GGUF with `expected dtype c10::Half for 'weight' but got dtype float`, because the file stores the fp32 `adaln_t_table` as fp16. The fix is to cast it to fp32 in `comfy/ldm/minimax/model.py`: `cast_to(self.adaln_t_table, dtype=torch.float32, device=device)`.
+- ComfyUI's MiniMax code fails on this GGUF with `expected dtype c10::Half for 'weight' but got dtype float`, because the file stores the fp32 `adaln_t_table` as fp16. The fix is to cast it to fp32 in `comfy/ldm/minimax/model.py`: `cast_to(self.adaln_t_table, dtype=torch.float32, device=device)` ([ComfyUI#18216](https://github.com/Comfy-Org/ComfyUI/pull/18216)).
 - The Q2_K text-encoder file has no GGUF metadata, so load it with calcuis' `gguf` node pack (`ClipLoaderGGUF`, type `minimax`). Its 5-D vision patch-embed weight arrives flattened to `[3456, 2, 16, 16]` and has to be reshaped to `[1152, 3, 2, 16, 16]`. Copy [`comfyui_nodes/gguf_clip_5d_fix.py`](comfyui_nodes/gguf_clip_5d_fix.py) into ComfyUI's `custom_nodes` and use its "GGUF CLIP Loader (5-D fix)" node instead.
+- For speed, copy [`comfyui_nodes/minimax_h3_fp16.py`](comfyui_nodes/minimax_h3_fp16.py) into `custom_nodes` too (above). It needs no workflow change; `MINIMAX_H3_FP16=off` turns it off.
 
 If you use an int8 H3 file on ROCm instead, it also needs the int8 fix in [ComfyUI#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) (see "int8 models").
 
