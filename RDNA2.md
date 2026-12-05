@@ -97,6 +97,20 @@ The first run of each model is slow while kernels are tuned. Results are cached 
 - **Krea 2 GGUF:** city96's ComfyUI-GGUF rejects the `krea2` architecture. [calcuis/gguf](https://github.com/calcuis/gguf)'s `LoaderGGUF` loads it.
 - **VRAM:** torchvulkan keeps freed memory cached up to its budget, so VRAM use looks high. With #119, overflow goes to system RAM (slower, but the desktop keeps working). Don't run models that nearly fill VRAM on builds without #119.
 
+## int8 models
+
+ComfyUI's int8 formats (`int8_tensorwise`, usually sold as "int8 convrot") run on this branch. With the patch above, ComfyUI dequantizes them to fp16 on Vulkan instead of using torchvulkan's `torch._int_mm`: that op gives exact results, but it's about 4× slower per step here. On the official ROCm wheels, ComfyUI's default int8 path crashes on RDNA2 (`HIPBLAS_STATUS_INVALID_VALUE`; hipBLASLt has no gfx1030 int8 kernels). See [ComfyUI#17659](https://github.com/Comfy-Org/ComfyUI/issues/17659) and the open fixes [#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) and [#17667](https://github.com/Comfy-Org/ComfyUI/pull/17667).
+
+Warm runs at 1024², dequantized int8 on both sides, s/step:
+
+| Model | Vulkan | ROCm 7.14 | Unquantized, Vulkan / ROCm |
+| --- | --- | --- | --- |
+| Anima Turbo int8, CFG 1 | 1.12 | 2.71 | Anima base fp16: 0.70 / 2.68 |
+| Z-Image Turbo int8 | 2.78 | 2.33 | bf16: **1.80** / 2.25 |
+| Krea 2 Turbo int8 | 6.38 | 6.10 | Q4 GGUF: **5.12** / 6.28 |
+
+On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% on Vulkan, and nothing is gained on ROCm. For Krea 2, the GGUF is faster on both. Z-Image is the one model here where ROCm finishes a whole image first (19.0 s vs 26.7 s for 8 steps, bf16): Vulkan's steps are faster, but its text-encoder, loading and VAE time outweigh them at 8 steps. The images match across backends (Z-Image 43 dB, Krea 2 24 dB, same picture). One SDXL int8 checkpoint gave black images (fp16) or noise (fp32) on both backends. Its scales look per-row but aren't marked as such, so it's probably the file, not the backend.
+
 ## Other Vulkan options
 
 Measured on the same card, models, prompts, seeds and settings (warm runs, s/step):
