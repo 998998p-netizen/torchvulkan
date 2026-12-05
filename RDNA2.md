@@ -105,9 +105,9 @@ Measured on the same card, models, prompts, seeds and settings (warm runs, s/ste
 | --- | --- | --- |
 | ComfyUI + this branch | **0.50** | **1.39** |
 | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (Vulkan, release master-1195-f036d77) | 0.88, plus a 7.4 s VAE decode | 3.38 |
-| ComfyUI + [PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), same torchvulkan | 1.6–4.0 | not measured |
+| ComfyUI + [PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), same torchvulkan | 1.6–4.0 as-is; 0.48–0.50 with PyTorch attention allowed | not measured |
 
-stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on by itself, so that's its best case here; GGUF models (Krea 2, Wan) weren't tried. ComfyUI PR #17681 overestimates free VRAM, so ComfyUI keeps models loaded that don't fit and the overflow goes to system RAM; until that's fixed, use the patch in this guide.
+stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on by itself, so that's its best case here; GGUF models (Krea 2, Wan) weren't tried. ComfyUI PR #17681 forces ComfyUI's sub-quadratic attention on Vulkan, even with `--use-pytorch-cross-attention`. With that override removed it matches the patch in this guide (SDXL 0.48–0.50 s/step, Krea 2 5.03); as-is it's 3–10× slower, so use the patch here until the PR changes.
 
 ## Known limits
 
