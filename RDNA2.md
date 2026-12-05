@@ -28,7 +28,7 @@ RX 6900 XT (16 GB), Linux, Mesa 26.3.1 RADV. Same ComfyUI commit, workflows and 
 | Model | ROCm 7.14 | ROCm 10.0 | this branch | vs best ROCm |
 | --- | --- | --- | --- | --- |
 | Wan 2.2 I2V 14B, Q4_K_M GGUF, 480×480, 33 frames | 11.5 (split) | 11.2 (split) | **9.3** | 1.2× faster |
-| Anima, 1024², CFG 4 | 2.16–2.19 | 2.12 | **1.42–1.46** | 1.45× faster ² |
+| Anima, 1024², CFG 4 | 2.16–2.19 | 2.12 | **1.36** | 1.55× faster ² |
 | Krea 2 Turbo, Q4_K_M GGUF, 1024², 8 steps | 6.3 | 6.4 | **5.1** | 1.2× faster |
 | SDXL (Illustrious checkpoint), 1024², CFG 6 | 0.51 | 0.56 | **0.47–0.48** | 1.07× faster ¹ |
 | Flux 2 Klein 9B, fp8, 1024², 4 steps | 3.4–3.75 | 3.85 | **3.1–3.4** | even |
@@ -37,13 +37,13 @@ For comparison, torchvulkan 0.3.0 without these PRs: Wan 25.8, Anima 3.00, SDXL 
 
 ¹ Per image, SDXL's fp32 VAE decode is ~1 s slower than ROCm's. With the fp16-fix VAE (see Tips below), a 10-step image takes 6.5 s.
 
-² An earlier version of this table showed 1.35–1.39 s/step (1.55×). That was measured with a lab-only RoPE node that this guide doesn't include; with the setup described below, Anima runs at 1.42–1.46 on this branch and its previous version alike.
+² With `vulkan_rope_fix.py` (ComfyUI step 3 below). Earlier versions of this guide showed this figure without including that file; without it, Anima runs at 1.42–1.46 s/step (1.45×).
 
 **ROCm attention modes.** On gfx1030, stock ComfyUI uses its sub-quadratic attention, because PyTorch has neither flash nor memory-efficient attention compiled for that GPU (in ROCm 7.14 or 10.0). That default is ROCm's fastest mode here for every model except Wan, where `--use-split-cross-attention` takes it from 20.6 to 11.5 s/step. `--use-pytorch-cross-attention` is slower on every model, and runs Wan out of memory. An earlier version of this table compared Wan against ROCm's default and showed 1.9×; thanks to PoizoneHelp on Reddit and misakaai-dev on [Discussion #122](https://github.com/zainsharief/torchvulkan/discussions/122) for catching it.
 
 **TunableOp** doesn't help on gfx1030. Its hipBLASLt candidates fail because hipBLASLt has no gfx1030 kernels. With `PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0`, SDXL tuned to 0.50 s/step against 0.51, and tuning Klein crashed the process with a GPU memory fault.
 
-Anima and SDXL images are 29–43 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. `tests/test_pytorch_ops.py`: 5817 passed, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main).
+Anima and SDXL images are 29–44 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. `tests/test_pytorch_ops.py`: 5817 passed, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main).
 
 ## Build
 
@@ -80,6 +80,7 @@ python -c "import torch, torchvulkan; print(torch.ones(2, device='vulkan') * 2)"
 pip install -r requirements.txt
 git apply .\torchvulkan\rdna2\comfyui-vulkan-device.patch
 copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_linear_fix.py custom_nodes\
+copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_rope_fix.py custom_nodes\
 python main.py
 ```
 
@@ -89,7 +90,7 @@ Change the SDK path to where you installed it. The torchvulkan build takes a lon
 
 1. Install ComfyUI's requirements into the same venv: `pip install -r requirements.txt`. torch and torchvision are already satisfied by the CPU builds above.
 2. Register the vulkan device. [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681) by softcookiepp would add this to ComfyUI itself; until it's merged, from your ComfyUI folder, `git apply /path/to/torchvulkan/rdna2/comfyui-vulkan-device.patch`. It is ~45 lines in `comfy/model_management.py` and applies to ComfyUI master as of 2026-12-03.
-3. Copy `rdna2/comfyui_nodes/vulkan_linear_fix.py` into `ComfyUI/custom_nodes/`. It works around a slow `F.linear` path that is still open upstream (Anima: 1.7 → 1.45 s/step; images are pixel-identical with and without it).
+3. Copy `rdna2/comfyui_nodes/vulkan_linear_fix.py` and `rdna2/comfyui_nodes/vulkan_rope_fix.py` into `ComfyUI/custom_nodes/`. The first works around a slow `F.linear` path that is still open upstream (Anima: 1.7 → 1.45 s/step; images are pixel-identical with and without it). The second gives comfy_kitchen's fused RMS-norm + RoPE op, used by Anima, a vulkan version instead of its eight-pass fallback (Anima: 1.45 → 1.36 s/step; it computes in fp16, so images differ slightly, 32–44 dB from ROCm's against 36–43 without it). Neither affects the other models in the table.
 4. Start ComfyUI normally (`python main.py`). The log should say `Device: vulkan:0 AMD Radeon RX 6900 XT (RADV NAVI21)`.
 
 The first run of each model is slow while kernels are tuned. Results are cached in `~/.cache/torchvulkan`.
