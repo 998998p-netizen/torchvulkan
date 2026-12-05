@@ -10,6 +10,8 @@ __exported import helpers.unary_ops;
 [[vk::constant_id(3)]] public const uint HAS_BIAS = 0;
 [[vk::constant_id(4)]] public const uint ACTIVATION = 0;
 [[vk::constant_id(5)]] public const uint TILE_M = 128;
+// matmul only (conv_simd uses id 6): B's K dimension is the contiguous one (F.linear's w.t()), so its tile loads along K
+[[vk::constant_id(7)]] public const uint B_KMAJOR = 0;
 
 public static const int TILE_N = 128;
 public static const int TILE_K = 16;
@@ -186,6 +188,28 @@ public void matmulTile<
         }
 
         // loads a TILE_K x TILE_N block of B into shared memory
+        if (B_KMAJOR == 1)
+        {
+            // a K-major B (F.linear's weight, transposed) read along N would cost a strided load per element: instead
+            // TILE_K neighbouring threads read one column's TILE_K contiguous values, for VEC columns each
+            [unroll] for (int i = 0; i < loads_per_thread_B; ++i)
+            {
+                uint load_idx = thread_idx + (i * threads);
+                uint row_B = load_idx % TILE_K;
+                uint col_base = (load_idx / TILE_K) * VEC;
+                uint global_row = k_block + row_B;
+
+                [unroll] for (int v = 0; v < VEC; ++v)
+                {
+                    uint col_B = col_base + v;
+                    uint global_col = wg.x * TILE_N + col_B;
+                    T value = T(0);
+                    if (global_row < K && global_col < N) value = b.load(batch, global_row, global_col);
+                    smemB[row_B * VECTORS_PER_TILE_ROW_N + col_B / VEC][col_B % VEC] = value;
+                }
+            }
+        }
+        else
         [unroll] for (int i = 0; i < loads_per_thread_B; ++i)
         {
             uint load_idx = thread_idx + (i * threads);
