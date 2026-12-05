@@ -34,6 +34,8 @@ bool dispatch_transpose_copy(const at::TensorIterator& iter, const at::Tensor& s
     constexpr uint64_t TILE = 64;
     if ((n0 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[0] || (n1 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[1] ||
         batch > limits.maxComputeWorkGroupCount[2] || limits.maxComputeWorkGroupInvocations < 256) return false;
+    // the shader's tile is TILE x (TILE + 1) elements: 33 KB for 8-byte elements, over Apple's 32 KB
+    if (TILE * (TILE + 1) * static_cast<uint64_t>(esize) > limits.maxComputeSharedMemorySize) return false;
 
     ShaderKey shader_key{torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type())};
     if (!can_dispatch(device, torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type()))) return false;
@@ -75,11 +77,7 @@ void dispatch_copy_shader(const at::Tensor& src, const at::Tensor& dst)
     TORCH_CHECK(out_dims <= MAX_DIMS, "torchvulkan [ERROR]: A strided copy has ", out_dims, " dimensions after coalescing; the copy shader supports ", MAX_DIMS, ".");
     TORCH_CHECK(fits_32bit_indexing(iter), "torchvulkan [ERROR]: A strided copy of ", numel, " elements is too large for the copy shader's 32-bit indexing.");
 
-    static const bool transpose_copy_enabled = [] {
-        const char* v = std::getenv("TORCHVULKAN_TRANSPOSE_COPY");
-        return !(v && std::string(v) == "0");
-    }();
-    if (transpose_copy_enabled && dispatch_transpose_copy(iter, src, dst)) return;
+    if (dispatch_transpose_copy(iter, src, dst)) return;
 
     DeviceContext* device = get_device_context(dst);
     ShaderKey shader_key{torchvulkan::Kernel::COPY, get_dtype_width_variant(dst.scalar_type())};
