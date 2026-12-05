@@ -123,10 +123,10 @@ Text-to-video with audio, 8 steps, CFG 1, seconds per step:
 
 | Clip | ROCm 7.14 | ROCm 7.14 + node | this branch + node | this branch, no node |
 | --- | --- | --- | --- | --- |
-| 512×288, 39 frames (1.6 s) | 5.37 | 5.25 | **4.85** | 28.6 |
-| 768×432, 65 frames (2.7 s) | 32.9 | 29.2 | **25.3** (2 steps) | not run |
+| 512×288, 39 frames (1.6 s) | 5.37 | 5.25 | **4.85–4.95** | 28.6 |
+| 768×432, 65 frames (2.7 s) | 32.9 | 29.2 | **23.8–25.3** (2 steps) | not run |
 
-With the server kept running and only the seed changed, a 512×288 clip takes 48 s on this branch with the node, 50 s on ROCm. The node doesn't change the outputs' quality: video and audio are as clean as in fp32. Each run's take differs a little from fp32 (video PSNR 27–29 dB), but two fp32 runs with the same seed on ROCm also differ (36–38 dB). No value overflowed fp16 at 512×288 (39 and 97 frames) or 768×432; the scaled layers used at most 21% of the headroom the node allows. The node also works on ROCm, where it skips the per-block wait. A 768×432 clip with 124 frames (5.2 s) peaked at 16.3 GB of VRAM on ROCm without the node, and ComfyUI moved part of the video VAE to system RAM to decode it.
+With the server kept running and only the seed changed, a 512×288 clip takes 48–51 s on this branch with the node (the same build varied this much between sessions on one day; ROCm didn't), and 49.6 s on ROCm, so the two are about even end to end. The node doesn't change the outputs' quality: video and audio are as clean as in fp32. Each run's take differs a little from fp32 (video PSNR 27–29 dB), but two fp32 runs with the same seed on ROCm also differ (36–38 dB). No value overflowed fp16 at 512×288 (39 and 97 frames) or 768×432; the scaled layers used at most 21% of the headroom the node allows. The node also works on ROCm, where it skips the per-block wait. A 768×432 clip with 124 frames (5.2 s) peaked at 16.3 GB of VRAM on ROCm without the node, and ComfyUI moved part of the video VAE to system RAM to decode it.
 
 Files that fit 16 GB: ChrisColeTech's [MiniMax H3 turbo Q4_K_M GGUF](https://huggingface.co/ChrisColeTech/minimax-h3-turbo-GGUF) (11.4 GB, 8-step turbo merged in, no LoRA needed), the 32B Qwen3-VL text encoder as a Q2_K GGUF (~13 GB, it's offloaded before sampling), and the H3 video and audio VAEs. As of ComfyUI d88d77d this needs three workarounds, plus the node for speed:
 
