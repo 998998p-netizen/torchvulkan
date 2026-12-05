@@ -109,15 +109,23 @@ void dispatch_copy_shader(const at::Tensor& src, const at::Tensor& dst)
     );
 }
 
+// Same sizes and strides on both sides, with no gaps (a transposed weight, a channels_last activation): the storage
+// bytes are laid out identically, so they copy as they are instead of being transposed on one side and back on the other.
+static bool same_dense_layout(const at::Tensor& a, const at::Tensor& b)
+{
+    return a.sizes() == b.sizes() && a.strides() == b.strides() && a.is_non_overlapping_and_dense() && b.is_non_overlapping_and_dense();
+}
+
 void copy_host_to_vulkan(at::Tensor src, const at::Tensor& dst)
 {
     if (src.scalar_type() != dst.scalar_type()) src = src.to(dst.scalar_type());
-    if (!src.is_contiguous()) src = src.contiguous();
+    const bool same_layout = same_dense_layout(src, dst);
+    if (!src.is_contiguous() && !same_layout) src = src.contiguous();
 
     materialize_cow(dst);
     void* dest_ptr = extract_buffer(dst.storage());
     uint64_t dest_offset = extract_buffer_offset(dst.storage()) + dst.storage_offset() * dst.itemsize();
-    if (dst.is_contiguous()) {
+    if (dst.is_contiguous() || same_layout) {
         globalVulkanAllocator.copy_host_to_device(dest_ptr, dest_offset, src.data_ptr(), dst.nbytes());
         return;
     }
@@ -165,12 +173,13 @@ void copy_vulkan_to_host(at::Tensor src, const at::Tensor& dst)
         src = std::move(temp);
     }
 
-    if (!src.is_contiguous()) src = src.contiguous();
+    const bool same_layout = same_dense_layout(src, dst);
+    if (!src.is_contiguous() && !same_layout) src = src.contiguous();
 
     void* src_ptr = extract_buffer(src.storage());
     uint64_t src_offset = extract_buffer_offset(src.storage()) + src.storage_offset() * src.itemsize();
 
-    if (dst.is_contiguous()) {
+    if (dst.is_contiguous() || same_layout) {
         globalVulkanAllocator.copy_device_to_host(dst.data_ptr(), src_ptr, src_offset, dst.nbytes());
         return;
     }
