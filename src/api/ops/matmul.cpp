@@ -675,8 +675,153 @@ at::Tensor dispatch_matmul_coop_shader(
     return finish_matmul_output(out, shape);
 }
 
+// lab: products with at most 8 rows (decoding) on matmul_gemv.slang, which streams the weight once at full width.
+// TORCHVULKAN_GEMV=0 turns it off; TORCHVULKAN_GEMV_MAX_M=n routes M <= n only (1 to 8).
+uint32_t gemv_max_m()
+{
+    static const uint32_t max_m = [] {
+        const char* off = std::getenv("TORCHVULKAN_GEMV");
+        if (off && std::string(off) == "0") return 0u;
+        const char* m = std::getenv("TORCHVULKAN_GEMV_MAX_M");
+        return m ? static_cast<uint32_t>(std::clamp(std::atoi(m), 0, 8)) : 8u;
+    }();
+    return max_m;
+}
+
+const uint32_t GEMV_THREADS = 256;
+
+// the product of a few rows on the gemv kernel, or an undefined tensor where it doesn't apply
+at::Tensor dispatch_matmul_gemv(
+    const at::Tensor& self_,
+    const at::Tensor& other_,
+    const at::Tensor& bias_,
+    const at::Scalar& alpha,
+    const at::Scalar& beta,
+    MatmulActivation activation)
+{
+    DeviceContext* device = get_device_context(self_);
+    if (!device->support_subgroup_control || !device->support_subgroup_arithmetic) return {};
+    if (self_.dim() < 2 || other_.dim() < 2 || self_.scalar_type() != other_.scalar_type()) return {};
+    MatmulShape shape = get_matmul_shape(self_, other_);
+    uint32_t M = shape.M, K = shape.K, N = shape.N;
+    int64_t B = shape.B;
+    if (M == 0 || M > gemv_max_m() || N == 0 || K == 0 || B == 0) return {};
+
+    c10::ScalarType dtype = self_.scalar_type();
+    if (dtype != at::kHalf && dtype != at::kFloat) return {};
+    if (device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return {};
+    if (dtype == at::kHalf && (!device->support_float16 || !device->support_int16)) return {};
+    bool valve = dtype == at::kHalf && device->support_dot2_f16_f32;
+    torchvulkan::Kernel kernel = valve ? torchvulkan::Kernel::MATMUL_GEMV_VALVE : torchvulkan::Kernel::MATMUL_GEMV;
+    if (!can_dispatch(device, kernel, dtype)) return {};
+
+    const uint32_t elems = 16 / static_cast<uint32_t>(c10::elementSize(dtype));
+    if (K % elems != 0) return {};
+
+    // the kernel loads A along K, and B along whichever of K and N is contiguous
+    if (shape.self.stride(-1) != 1) return {};
+    bool b_kmajor = shape.other.stride(-2) == 1;
+    bool b_nmajor = !b_kmajor && shape.other.stride(-1) == 1 && N % elems == 0;
+    if (!b_kmajor && !b_nmajor) return {};
+
+    uint32_t has_bias = (bias_.defined() && beta.toDouble() != 0.0) ? 1 : 0;
+    TORCH_CHECK(activation != MatmulActivation::GELU || at::isFloatingType(dtype),
+        "torchvulkan [ERROR]: gelu is only defined for floating point matmuls, not ", dtype);
+    MatmulOperands ops = prepare_matmul_operands(shape.self, shape.other, bias_, has_bias, dtype, M, K, N, B, shape.batch_shape);
+    // a broadcast batch can come back as a copy: check the operands the kernel reads
+    if (ops.self_b.stride(2) != 1 || (b_kmajor ? ops.other_b.stride(1) != 1 : ops.other_b.stride(2) != 1)) return {};
+    if (get_batch_address(ops.self_b, 0) % 16 != 0 || get_batch_address(ops.other_b, 0) % 16 != 0) return {};
+    if (B > 1 && (ops.self_b.stride(0) % elems != 0 || ops.other_b.stride(0) % elems != 0)) return {};
+    if (M > 1 && ops.self_b.stride(1) % elems != 0) return {};
+    if (b_kmajor && N > 1 && ops.other_b.stride(2) % elems != 0) return {};
+    if (!b_kmajor && ops.other_b.stride(1) % elems != 0) return {};
+
+    at::Tensor out = at::empty({B, M, N}, ops.self_b.options());
+    if (!fits_matmul_indexing(ops, out)) return {};
+    materialize_cow(out);
+
+    std::vector<uint32_t> subgroups;
+    for (uint32_t s : subgroup_size_options(device)) if (s >= 8 && s <= GEMV_THREADS) subgroups.push_back(s);
+    if (subgroups.empty()) return {};
+
+    const int64_t max_batch = device->properties.limits.maxComputeWorkGroupCount[2];
+    auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
+        uint32_t lanes = config[0];
+        uint32_t split = config[1];
+        uint32_t columns = b_kmajor ? (GEMV_THREADS / lanes) * split : split * elems;
+        TuneDispatch d;
+        d.key = ShaderKey{kernel, dtype};
+        d.subgroupSize = lanes;
+        d.spd.push(GEMV_THREADS)
+             .push(uint32_t(1))
+             .push(uint32_t(0)) // IS_ALIGNED: the epilogue reads the bias and writes the output through their strides
+             .push(has_bias)
+             .push(static_cast<uint32_t>(activation))
+             .at(7)
+             .push(uint32_t(b_kmajor))
+             .at(9)
+             .push(M)
+             .push(elems)
+             .push(b_kmajor ? split : uint32_t(1))
+             .push(lanes)
+             .push(b_kmajor ? uint32_t(1) : split);
+        uint32_t strides_a[4], strides_b[4], strides_c[4];
+        uint32_t strides_bias[4] = {0, 0, 0, 0};
+        strides_of(ops.self_b, strides_a);
+        strides_of(ops.other_b, strides_b);
+        strides_of(out, strides_c);
+        if (has_bias) strides_of(ops.bias_b, strides_bias);
+        d.pcs.push(get_batch_address(ops.self_b, b0))
+             .push(get_batch_address(ops.other_b, b0))
+             .push(get_batch_address(out, b0))
+             .push(has_bias ? get_batch_address(ops.bias_b, b0) : uint64_t(0))
+             .push_array(strides_a)
+             .push_array(strides_b)
+             .push_array(strides_c)
+             .push_array(strides_bias)
+             .push(M)
+             .push(N)
+             .push(K)
+             .push(uint32_t(0))
+             .push_scalar(alpha, at::kFloat)
+             .push_scalar(beta, at::kFloat);
+        d.read = {ops.self_b, ops.other_b};
+        if (has_bias) d.read.push_back(ops.bias_b);
+        d.write = {out};
+        d.groupX = static_cast<uint32_t>(ceil_div(N, columns));
+        d.groupY = 1;
+        d.groupZ = static_cast<uint32_t>(batch);
+        return d;
+    };
+
+    TuneSpace space;
+    space.params = {
+        {"subgroup", subgroups},
+        // K-major: columns per subgroup; N-major: threads along N
+        {"split", b_kmajor ? std::vector<uint32_t>{1, 2, 4} : std::vector<uint32_t>{2, 4, 8}},
+    };
+    space.valid = [&](const TuneConfig& config) {
+        uint32_t columns = b_kmajor ? (GEMV_THREADS / config[0]) * config[1] : config[1] * elems;
+        if (!b_kmajor && config[0] != subgroups.front()) return false; // the N-major kernel doesn't use subgroups
+        return ceil_div(N, columns) <= device->properties.limits.maxComputeWorkGroupCount[0] &&
+            fits_workgroup_size(device, GEMV_THREADS, config[0]);
+    };
+    const TuneConfig& config = device->tuner->select(
+        ShaderKey{kernel, dtype},
+        matmul_tune_key(ops, M, N, K, B),
+        space,
+        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
+    );
+    if (config.empty()) return {};
+    for (int64_t b0 = 0; b0 < B; b0 += max_batch)
+    {
+        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
+    }
+    return finish_matmul_output(out, shape);
+}
+
 at::Tensor dispatch_matmul_shader(
-    const at::Tensor& self, 
+    const at::Tensor& self,
     const at::Tensor& other,
     const at::Tensor& bias,
     const at::Scalar& alpha,
@@ -685,6 +830,12 @@ at::Tensor dispatch_matmul_shader(
     std::function<at::Tensor()> cpu_fallback)
 {
     DeviceContext* device = get_device_context(self);
+
+    if (gemv_max_m() > 0 && self.dim() >= 2 && self.size(-2) <= gemv_max_m())
+    {
+        at::Tensor result = dispatch_matmul_gemv(self, other, bias, alpha, beta, activation);
+        if (result.defined()) return result;
+    }
 
     if (device->support_coopmat) return dispatch_matmul_coop_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
     return dispatch_matmul_simd_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
