@@ -1,10 +1,10 @@
-# torchvulkan for RDNA2 (RX 6000) image and video generation
+# torchvulkan for RDNA2 (RX 6000) image, video and music generation
 
-This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of fe37a12, a few commits past v0.3.0) with six open pull requests and three fixes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. None of them is merged upstream yet. Use the official release if you want a supported build.
+This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of fe37a12, a few commits past v0.3.0) with six open pull requests and four changes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. None of them is merged upstream yet. Use the official release if you want a supported build.
 
-RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the models below.
+RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the image and video models below. For the music models, see [Music](#music-ace-step-15-and-yue2).
 
-This branch, the guide, PRs #116–#119 and the two unsubmitted fixes were written by Claude Code (Anthropic's AI coding agent), working at this fork owner's suggestion on their RX 6900 XT. They chose what to test and approved what to publish. The other changes are other people's work, credited below.
+This branch, the guide, its ComfyUI nodes, PRs #116–#119 and the unsubmitted changes were written by Claude Code (Anthropic's AI coding agent), working at this fork owner's suggestion on their RX 6900 XT. They chose what to test and approved what to publish. The other changes are other people's work, credited below.
 
 ## What's in it
 
@@ -19,8 +19,9 @@ This branch, the guide, PRs #116–#119 and the two unsubmitted fixes were writt
 | [perf/simd-matmul-b-kmajor](https://github.com/998998p-netizen/torchvulkan/tree/perf/simd-matmul-b-kmajor) (not yet submitted) | Claude Code (this fork) | The SIMD matmul reads a transposed B (`x @ w.T`, the layout `F.linear` uses) along K instead of across it ([#114](https://github.com/zainsharief/torchvulkan/issues/114)) |
 | [perf/same-layout-copy](https://github.com/998998p-netizen/torchvulkan/tree/perf/same-layout-copy) (not yet submitted) | Claude Code (this fork) | Transposed and channels_last tensors copy between CPU and GPU as they are, instead of being transposed on one side and back on the other (0.7 → 10 GB/s up, 1.1 → 6 GB/s down; a video VAE's load and unload went from 3.5 to 0.7 s) |
 | [fix/wait-freed-vram](https://github.com/998998p-netizen/torchvulkan/tree/fix/wait-freed-vram) (not yet submitted) | Claude Code (this fork) | After freeing VRAM, waits (~50 ms) for the kernel to release it before reusing it. Before, a model loaded right after another was unloaded could land partly in system RAM and stay there: MiniMax H3's first run after starting ComfyUI took 116–121 s instead of 67–69 s |
+| [few-row matmul](https://github.com/998998p-netizen/torchvulkan/commit/b245f57) (not yet submitted) | Claude Code (this fork) | Matrix products with at most 8 rows (a language model generating one token at a time, single-row `F.linear`) run on a kernel that streams the weight once at full memory speed, instead of on a tiled kernel built for large matrices: 2–7× faster on those calls. This is what makes the music models' language models usable here. `TORCHVULKAN_GEMV=0` turns it off |
 
-The branch's merge commits are these PRs' and branches' current heads, unchanged.
+The branch's merge commits are these PRs' and branches' current heads, unchanged. [`rdna2/lab/`](rdna2/lab/) has the lab nodes and scripts these results were measured with; you don't need them to use the branch.
 
 ## Results
 
@@ -44,7 +45,7 @@ For comparison, torchvulkan 0.3.0 without these PRs: Wan 25.8, Anima 3.00, SDXL 
 
 **TunableOp** doesn't help on gfx1030. Its hipBLASLt candidates fail because hipBLASLt has no gfx1030 kernels. With `PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0`, SDXL tuned to 0.50 s/step against 0.51, and tuning Klein crashed the process with a GPU memory fault.
 
-Anima and SDXL images are 29–44 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. `tests/test_pytorch_ops.py`: 5817 passed, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main).
+Anima and SDXL images are 29–44 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. The few-row matmul kernel left every model in the table, and MiniMax H3, at the same speed (each run with it off and on, same build). It changes their outputs only by rounding: images 36–45 dB from the old kernels', the same spread as between two sessions with the old kernels (33–44 dB); MiniMax H3 22–27 dB, the same as between Vulkan and ROCm. Against a float64 reference its results are more accurate than the old kernels' (on MiniMax H3's few-row calls, relative error 1e-7–5e-7 against 1e-6–8e-6). `tests/test_pytorch_ops.py` and the group-norm and upsample tests: 5916 passed, 90 skipped, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main and the 0.3.0 release).
 
 ## Build
 
@@ -119,7 +120,7 @@ On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% 
 
 ## MiniMax H3 (video + audio)
 
-MiniMax H3 runs on a 16 GB RX 6900 XT. ComfyUI only allows bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32, where torchvulkan is much slower than in fp16. Plain fp16 overflows to NaN. [`comfyui_nodes/minimax_h3_fp16.py`](comfyui_nodes/minimax_h3_fp16.py) runs the four large linear layers of each block in fp16 and keeps the rest in fp32. Two of those layers exceed fp16's range, so their inputs are scaled down by a power of two first, which is exact. On Vulkan it also waits for the GPU after each block; without that, torchvulkan queues so far ahead that a 768×432 clip spills VRAM to system RAM and runs 2.7× slower ([#77](https://github.com/zainsharief/torchvulkan/issues/77)). With the node, this branch was faster than ROCm at both sizes tested. Start ComfyUI with `--reserve-vram 3`: without it, the first run spilled 7.5 GB to system RAM and ran at 6.9 s/step instead of 4.8.
+MiniMax H3 runs on a 16 GB RX 6900 XT. ComfyUI only allows bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32, where torchvulkan is much slower than in fp16. Plain fp16 overflows to NaN. [`rdna2/comfyui_nodes/minimax_h3_fp16.py`](rdna2/comfyui_nodes/minimax_h3_fp16.py) runs the four large linear layers of each block in fp16 and keeps the rest in fp32. Two of those layers exceed fp16's range, so their inputs are scaled down by a power of two first, which is exact. On Vulkan it also waits for the GPU after each block; without that, torchvulkan queues so far ahead that a 768×432 clip spills VRAM to system RAM and runs 2.7× slower ([#77](https://github.com/zainsharief/torchvulkan/issues/77)). With the node, this branch was faster than ROCm at both sizes tested. Start ComfyUI with `--reserve-vram 3`: without it, the first run spilled 7.5 GB to system RAM and ran at 6.9 s/step instead of 4.8.
 
 Text-to-video with audio, 8 steps, CFG 1, seconds per step:
 
@@ -134,10 +135,36 @@ Files that fit 16 GB: ChrisColeTech's [MiniMax H3 turbo Q4_K_M GGUF](https://hug
 
 - The diffusion GGUF declares its architecture as `ltx2`, which city96's ComfyUI-GGUF rejects; add `"ltx2"` to `IMG_ARCH_LIST` in its `loader.py`.
 - ComfyUI's MiniMax code fails on this GGUF with `expected dtype c10::Half for 'weight' but got dtype float`, because the file stores the fp32 `adaln_t_table` as fp16. The fix is to cast it to fp32 in `comfy/ldm/minimax/model.py`: `cast_to(self.adaln_t_table, dtype=torch.float32, device=device)` ([ComfyUI#18216](https://github.com/Comfy-Org/ComfyUI/pull/18216)).
-- The Q2_K text-encoder file has no GGUF metadata, so load it with calcuis' `gguf` node pack (`ClipLoaderGGUF`, type `minimax`). Its 5-D vision patch-embed weight arrives flattened to `[3456, 2, 16, 16]` and has to be reshaped to `[1152, 3, 2, 16, 16]`. Copy [`comfyui_nodes/gguf_clip_5d_fix.py`](comfyui_nodes/gguf_clip_5d_fix.py) into ComfyUI's `custom_nodes` and use its "GGUF CLIP Loader (5-D fix)" node instead.
-- For speed, copy [`comfyui_nodes/minimax_h3_fp16.py`](comfyui_nodes/minimax_h3_fp16.py) into `custom_nodes` too (above). It needs no workflow change; `MINIMAX_H3_FP16=off` turns it off.
+- The Q2_K text-encoder file has no GGUF metadata, so load it with calcuis' `gguf` node pack (`ClipLoaderGGUF`, type `minimax`). Its 5-D vision patch-embed weight arrives flattened to `[3456, 2, 16, 16]` and has to be reshaped to `[1152, 3, 2, 16, 16]`. Copy [`rdna2/comfyui_nodes/gguf_clip_5d_fix.py`](rdna2/comfyui_nodes/gguf_clip_5d_fix.py) into ComfyUI's `custom_nodes` and use its "GGUF CLIP Loader (5-D fix)" node instead.
+- For speed, copy [`rdna2/comfyui_nodes/minimax_h3_fp16.py`](rdna2/comfyui_nodes/minimax_h3_fp16.py) into `custom_nodes` too (above). It needs no workflow change; `MINIMAX_H3_FP16=off` turns it off.
 
 If you use an int8 H3 file on ROCm instead, it also needs the int8 fix in [ComfyUI#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) (see "int8 models").
+
+## Music: ACE-Step 1.5 and YuE2
+
+Both models generate a song in two stages: a language model writes tokens one at a time, then a diffusion model turns them into audio. ComfyUI allows only bf16 or fp32 for both, so on torchvulkan they compute in fp32 (on ROCm, in bf16). Token-by-token generation runs matrix products with one or two rows, which torchvulkan's tiled matmul did at a fraction of memory speed; the few-row matmul kernel above fixes that. [`rdna2/comfyui_nodes/music_fp16.py`](rdna2/comfyui_nodes/music_fp16.py) does the rest. Copy it into `custom_nodes`; it needs no workflow change, and `MUSIC_FP16=off` turns it off. It runs the large linear layers in fp16 and keeps everything else in ComfyUI's dtype:
+
+- **ACE-Step 1.5** (Vulkan only): the diffusion model's weights load as fp16 instead of fp32 (10 GB instead of 19, which doesn't fit a 16 GB card), and its linear layers run in fp16. One kind of them exceeds fp16's range (outputs up to 444,000) and two more come within 16× of it, so those three get their inputs scaled down by a power of two first, which is exact. The language model stays in fp32: with the few-row kernel, fp32 is faster there than fp16 plus the scaling its range would need.
+- **YuE2**: both models' weights are stored as int8, and ComfyUI dequantizes every layer on every call, which in the language model means on every token. The node dequantizes each layer once to fp16, and the 184,704-word output layer once to the compute dtype. Every value measured stays far inside fp16's range, so nothing needs scaling. The fp16 copies (~6 GB) are freed when ComfyUI unloads the model; ComfyUI's memory estimate doesn't count them while they're there.
+
+Whole song, seconds from queueing the prompt to the saved file; "warm" is a second run with only the seed changed:
+
+| Song | ROCm 7.14 | ROCm 7.14 + node | this branch + node | this branch, no node |
+| --- | --- | --- | --- | --- |
+| ACE-Step 1.5 XL Turbo, 30 s, warm | 32 | 32 (the node leaves it alone) | **26–32** | 33 |
+| YuE2 3B int8, 20 s, warm | not run | **42** | 54 | not run |
+| YuE2, first run after starting ComfyUI | 107 | 72–78 | **55–56** | 215 |
+
+Language-model speed, tokens per second: ACE-Step 7.9–8.3 here against 8.3 on ROCm; YuE2 18–19 here against 29–32 on ROCm. The YuE2 gap is the many small operations around each matmul (norms, rotary embedding, dtype casts, sampling over the 184,704-word vocabulary), each a few times slower per call on torchvulkan than on ROCm. YuE2's diffusion model runs at 0.33 s/step here against 0.36 on ROCm.
+
+Quality, against fp32 on the same language-model tokens: YuE2's audio is 55 dB SNR from fp32's. ACE-Step's is 11–34 dB depending on the song, with spectrogram correlation 0.986–0.988: the same music, with waveform differences that grow through the diffusion steps, as any rounding change does in a diffusion model (for scale: Vulkan fp32 and ROCm fp32 are 27 dB apart, measured without language-model codes). No listening tests were done. Levels match fp32's; where fp32 clips a few samples, the node's output clips the same ones. A language model that samples tokens can also pick a different token somewhere, as it can between any two builds, which gives a different take of the same song. Peak VRAM was 13.5 GB for YuE2 and 15–15.5 GB for ACE-Step, which also put 0.4–1.3 GB in system RAM (as it does without the node and on ROCm).
+
+Setup notes:
+
+- Both use ComfyUI's templates: `audio_ace_step1_5_xl_turbo` (`acestep_v1.5_xl_turbo_bf16.safetensors`) and `audio_yue2_text2music` (`yue2_3b_int8_convrot.safetensors`). The YuE2 runs above used 256 ABC tokens.
+- The YuE2 runs above had cunderw's [ComfyUI#17374](https://github.com/Comfy-Org/ComfyUI/pull/17374) (open) applied. It makes YuE2's text encoder respect the int8 formats the device has disabled; without it, it runs on torchvulkan's slow `torch._int_mm` (without the node: 420 s instead of 322 s, on this branch's previous version). From your ComfyUI folder: `curl -L https://github.com/Comfy-Org/ComfyUI/pull/17374.diff | git apply`.
+- On ROCm, YuE2's int8 checkpoint also needs [ComfyUI#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) or another way to keep ComfyUI off hipBLASLt's int8 path, which fails on gfx1030 (see "int8 models"). The ROCm figures above used a switch that makes ComfyUI dequantize int8 weights instead ([`rdna2/lab/nodes/lab_int8_mode.py`](rdna2/lab/nodes/lab_int8_mode.py)).
+- Keep `vulkan_linear_fix.py` at its default (`params`). Its `full` mode transposes every per-call weight, and the node's fp16 copies count as such: YuE2's language model ran ~2.5× slower with it.
 
 ## Other Vulkan options
 
@@ -166,12 +193,13 @@ stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on 
 - **Valve and the Mesa RADV/ACO developers**, for the driver and for `VK_VALVE_shader_mixed_float_dot_product`, which #94 uses.
 - **[Slang](https://github.com/shader-slang/slang)**, the shader compiler torchvulkan builds with.
 - **[softcookiepp](https://github.com/softcookiepp)**, for [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), which brings torchvulkan into ComfyUI upstream.
+- **[cunderw](https://github.com/cunderw)**, for [ComfyUI PR #17374](https://github.com/Comfy-Org/ComfyUI/pull/17374), which the YuE2 results use.
 - **xpnrt** (Reddit), for the Windows build steps and RX 6800 results.
 - **PoizoneHelp** (Reddit) and **[misakaai-dev](https://github.com/misakaai-dev)**, for questioning the ROCm baseline, which corrected the Wan result.
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** and its contributors. The device patch follows ComfyUI's existing XPU/NPU/MLU backends.
 - **[city96](https://github.com/city96/ComfyUI-GGUF)** (ComfyUI-GGUF, used for Wan) and **[calcuis](https://github.com/calcuis/gguf)** (gguf, used for Krea 2).
 - **[madebyollin](https://huggingface.co/madebyollin/sdxl-vae-fp16-fix)**, for the SDXL fp16-fix VAE.
-- The creators of the models tested: Wan 2.2, Krea 2, Flux 2 Klein (Black Forest Labs), SDXL (Stability AI), Anima, and the community finetunes and merges used here.
+- The creators of the models tested: Wan 2.2, Krea 2, Flux 2 Klein (Black Forest Labs), SDXL (Stability AI), Anima, MiniMax H3, ACE-Step 1.5, YuE2, and the community finetunes, merges and quantizations used here.
 - The PyTorch and ROCm teams, whose stack is the baseline everything here is measured against.
 
 Reports from other RX 6000 cards are welcome: open an issue on this fork with your card, driver and numbers.

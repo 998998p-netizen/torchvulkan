@@ -26,7 +26,8 @@
 #     accounting doesn't see them, so its own estimate of free VRAM is that much too high while they exist.
 #
 # Measured on an RX 6900 XT with this branch (20 s YuE2 song; 30 s ACE-Step song):
-#   YuE2 54 s warm (111 s without this file; ROCm with it: 42 s); ACE-Step 26-29 s warm (33 s without; ROCm 30 s).
+#   YuE2 55 s first run, 54 s warm (215 s first run without this file; ROCm with it: 72-78 s first, 42 s warm);
+#   ACE-Step 26-32 s warm (33 s without it; ROCm 32 s, where this file leaves ACE-Step alone).
 # Audio is as clean as fp32: the YuE2 acoustic model in fp16 is 55 dB SNR from fp32 on the same tokens. A sampling
 # language model may pick a different token now and then (as it does between any two builds), giving a different
 # take of the same song.
