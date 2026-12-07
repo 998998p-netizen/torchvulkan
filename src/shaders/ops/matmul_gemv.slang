@@ -26,7 +26,8 @@ import helpers.dot2;
 static const int GV_MAX_ROWS = 8;
 static const int GV_MAX_COLS = 4;
 static const int GV_THREADS = 256;
-// the largest workgroup output: N-major 8 chunks of 8 halves by 8 rows (K-major is at most 8 subgroups of 4 columns)
+// the largest workgroup output: N-major 8 chunks of 8 halves by 8 rows. K-major with small subgroups can ask for more
+// (8 lanes: 32 subgroups of up to 4 columns); the host only picks configs whose columns x rows fit (GEMV_MAX_OUT)
 static const int GV_MAX_OUT = 64 * GV_MAX_ROWS;
 
 static groupshared float gvOut[GV_MAX_OUT];

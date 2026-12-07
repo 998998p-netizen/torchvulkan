@@ -690,6 +690,8 @@ uint32_t gemv_max_m()
 }
 
 const uint32_t GEMV_THREADS = 256;
+// matmul_gemv.slang's gvOut: the most outputs (columns x rows) one workgroup can hold
+const uint32_t GEMV_MAX_OUT = 64 * 8;
 
 // the product of a few rows on the gemv kernel, or an undefined tensor where it doesn't apply
 at::Tensor dispatch_matmul_gemv(
@@ -804,6 +806,7 @@ at::Tensor dispatch_matmul_gemv(
     space.valid = [&](const TuneConfig& config) {
         uint32_t columns = b_kmajor ? (GEMV_THREADS / config[0]) * config[1] : config[1] * elems;
         if (!b_kmajor && config[0] != subgroups.front()) return false; // the N-major kernel doesn't use subgroups
+        if (columns * M > GEMV_MAX_OUT) return false; // e.g. 8-lane subgroups give 32 subgroups x 4 columns
         return ceil_div(N, columns) <= device->properties.limits.maxComputeWorkGroupCount[0] &&
             fits_workgroup_size(device, GEMV_THREADS, config[0]);
     };
