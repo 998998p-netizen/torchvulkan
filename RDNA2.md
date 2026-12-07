@@ -1,6 +1,6 @@
 # torchvulkan for RDNA2 (RX 6000) image, video and music generation
 
-This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of fe37a12, a few commits past v0.3.0) with six open pull requests and four changes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. None of them is merged upstream yet. Use the official release if you want a supported build.
+This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of 3afcd4f, 2026-12-07) with four open pull requests and four changes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. Two pull requests this branch carried, #94 and #117, have since been merged upstream, and now come from upstream main. Use the official release if you want a supported build.
 
 RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the image and video models below. For the music models, see [Music](#music-ace-step-15-and-yue2).
 
@@ -10,10 +10,10 @@ This branch, the guide, its ComfyUI nodes, PRs #116–#119 and the unsubmitted c
 
 | PR | Author | What it does |
 | --- | --- | --- |
-| [#94](https://github.com/zainsharief/torchvulkan/pull/94) | pdale-boop | float16 matmul and attention on RDNA2's packed `v_dot2` instructions. This is most of the speedup. |
+| [#94](https://github.com/zainsharief/torchvulkan/pull/94) (merged upstream) | pdale-boop | float16 matmul and attention on RDNA2's packed `v_dot2` instructions. This is most of the speedup. |
 | [#93](https://github.com/zainsharief/torchvulkan/pull/93) | hartmark | Faster group norm and nearest upsampling (VAE decoders) |
 | [#116](https://github.com/zainsharief/torchvulkan/pull/116) | Claude Code (this fork) | Tiled kernel for transposing copies (9 → 120 GB/s) |
-| [#117](https://github.com/zainsharief/torchvulkan/pull/117) | Claude Code (this fork) | Attention autotuning stays within VRAM (it could spill ~10 GB on the first run) |
+| [#117](https://github.com/zainsharief/torchvulkan/pull/117) (merged upstream) | Claude Code (this fork) | Attention autotuning stays within VRAM (it could spill ~10 GB on the first run) |
 | [#118](https://github.com/zainsharief/torchvulkan/pull/118) | Claude Code (this fork) | Faster broadcast elementwise ops |
 | [#119](https://github.com/zainsharief/torchvulkan/pull/119) | Claude Code (this fork) | Past the VRAM budget, use system RAM instead of evicting other programs. **Without it, a model that fills VRAM can starve the desktop compositor** (garbled screen, sometimes a reboot). |
 | [perf/simd-matmul-b-kmajor](https://github.com/998998p-netizen/torchvulkan/tree/perf/simd-matmul-b-kmajor) (not yet submitted) | Claude Code (this fork) | The SIMD matmul reads a transposed B (`x @ w.T`, the layout `F.linear` uses) along K instead of across it ([#114](https://github.com/zainsharief/torchvulkan/issues/114)) |
@@ -21,7 +21,7 @@ This branch, the guide, its ComfyUI nodes, PRs #116–#119 and the unsubmitted c
 | [fix/wait-freed-vram](https://github.com/998998p-netizen/torchvulkan/tree/fix/wait-freed-vram) (not yet submitted) | Claude Code (this fork) | After freeing VRAM, waits (~50 ms) for the kernel to release it before reusing it. Before, a model loaded right after another was unloaded could land partly in system RAM and stay there: MiniMax H3's first run after starting ComfyUI took 116–121 s instead of 67–69 s |
 | [few-row matmul](https://github.com/998998p-netizen/torchvulkan/commit/b245f57) (not yet submitted) | Claude Code (this fork) | Matrix products with at most 8 rows (a language model generating one token at a time, single-row `F.linear`) run on a kernel that streams the weight once at full memory speed, instead of on a tiled kernel built for large matrices: 2–7× faster on those calls. This is what makes the music models' language models usable here. `TORCHVULKAN_GEMV=0` turns it off |
 
-The branch's merge commits are these PRs' and branches' current heads, unchanged. [`rdna2/lab/`](rdna2/lab/) has the lab nodes and scripts these results were measured with; you don't need them to use the branch.
+The branch's merge commits are these PRs' and branches' current heads, unchanged, plus two fixes from a code review of the whole branch: the few-row matmul kernel no longer picks configurations that overflow its shared memory on GPUs with 8-lane subgroups (not RDNA2), and #116's transpose kernel no longer takes broadcast copies, which it did correctly but slowly. [`rdna2/lab/`](rdna2/lab/) has the lab nodes and scripts these results were measured with; you don't need them to use the branch.
 
 ## Results
 
