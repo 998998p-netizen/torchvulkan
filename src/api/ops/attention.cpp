@@ -593,6 +593,7 @@ double chunked_ns(const Attention& a)
     if (it != cache.end()) return it->second;
 
     // both runs take the same chunks (they follow free memory), so the first tunes every matmul the second times
+    TuningScratch scratch(device);
     at::Tensor out = attention_output(a);
     int64_t step = chunk_rows(a);
     chunked_forward(a, out, step);
@@ -625,17 +626,16 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     } else {
         kernels.push_back(1);
     }
-    if (attention_dot2_fits(a, device) && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
+    // rows reduce through subgroup xor shuffles and the rescale skip votes
+    if (attention_dot2_fits(a, device) && device->support_subgroup_shuffle_vote && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
 
     uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
     uint64_t max_l = uint64_t(1) << log2_ceil(a.L);
     size_t t_bytes = c10::elementSize(a.dtype);
     size_t a_bytes = c10::elementSize(a.accumulate);
 
-    // a split candidate allocates its partial outputs to be timed, and the allocator keeps them cached: at
-    // long sequences the splits together reach several times the device's memory and page to the host.
-    // Splits pay off when few query rows are left to spread over the device, where their buffers are small.
-    const uint64_t split_budget = (device->memoryFree() + device->cache.cachedDeviceBytes()) / 8;
+    // a search caches every split count's partial outputs, and splits only pay off where those are small
+    const uint64_t split_budget = device->memoryTotal() / 16;
     auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
 
     TuneSpace space;
@@ -657,6 +657,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
             // its tiling is fixed: the other params take one value
             return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_ROWS && t.bc == 32 && t.block == blocks.front() &&
                    (t.subgroup == 32 || t.subgroup == 64) && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
+                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
                    ceil_div(a.L, t.br) <= limits.maxComputeWorkGroupCount[0];
         }
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
@@ -864,6 +865,7 @@ bool run_backward(
             // take one value
             return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_BACKWARD_OWN && t.bc == ATTENTION_DOT2_BACKWARD_OWN &&
                    t.block == blocks.front() && (t.subgroup == 32 || t.subgroup == 64) &&
+                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
                    ceil_div(length, ATTENTION_DOT2_BACKWARD_OWN) <= limits.maxComputeWorkGroupCount[0];
         }
         if (t.wg > max_threads || t.bc > t.wg || t.wg % t.bc != 0) return false;
@@ -885,8 +887,10 @@ bool run_backward(
     };
 
     int64_t max_batch = limits.maxComputeWorkGroupCount[2];
+    // keyed on the dot2 kernel where it's offered, as in fused_forward: the tune key leaves out the alignment it needs
     const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP_BACKWARD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
+        ShaderKey{kernels.back() == 2 ? attention_dot2_backward_kernel(device)
+                  : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP_BACKWARD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
         attention_tune_key(a) | (static_cast<uint64_t>(mode) << 46),
         space,
         [&](const TuneConfig& c) { return attention_backward_dispatch(mode, a, c, dout, lse, delta, grad_a, grad_b, 0, std::min(max_batch, a.B)); }

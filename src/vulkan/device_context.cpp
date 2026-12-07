@@ -75,6 +75,36 @@ void DeviceContext::waitForReleasedMemory(size_t pre_free_budget, size_t size)
     }
 }
 
+void DeviceContext::releaseTuningBuffers()
+{
+    // no cached buffer is in use once pending work has run
+    shader_manager->flush();
+    vmaSetCurrentFrameIndex(allocator, 0);
+    size_t driver = driverBudget();
+    if (cache.releaseTuningBuffers()) {
+        held_budget.store(std::max(held_budget.load(), driver));
+        vmaSetCurrentFrameIndex(allocator, 0);
+    }
+}
+
+namespace {
+thread_local int tuning_depth = 0;
+}
+
+TuningScratch::TuningScratch(DeviceContext* device) : device_(device) { tuning_depth++; }
+
+TuningScratch::~TuningScratch()
+{
+    if (--tuning_depth > 0) return;
+    try {
+        device_->releaseTuningBuffers();
+    } catch (...) {
+        // a lost device fails the next call anyway; the buffers stay cached until then
+    }
+}
+
+bool TuningScratch::active() { return tuning_depth > 0; }
+
 size_t DeviceContext::memoryUsage()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
@@ -97,8 +127,21 @@ size_t DeviceContext::memoryFree()
     return budget > used ? budget - used : 0;
 }
 
-void DeviceContext::recordAllocation(size_t bytes)
+namespace {
+template <typename T>
+void raise_peak(std::atomic<T>& peak, T now)
 {
+    T old = peak.load();
+    while (now > old && !peak.compare_exchange_weak(old, now)) {}
+}
+}
+
+void DeviceContext::recordAllocation(size_t bytes, size_t requested)
+{
+    raise_peak(peak_requested_bytes, requested_bytes.fetch_add(requested) + requested);
+    total_requested_bytes.fetch_add(requested);
+    raise_peak(peak_allocation_count, allocation_count.fetch_add(1) + 1);
+    total_allocation_count.fetch_add(1);
     size_t now = allocated_bytes.fetch_add(bytes) + bytes;
     total_allocated_bytes.fetch_add(bytes);
     size_t peak = peak_allocated_bytes.load();
@@ -108,22 +151,40 @@ void DeviceContext::recordAllocation(size_t bytes)
     while (reserved > peak_reserved && !peak_reserved_bytes.compare_exchange_weak(peak_reserved, reserved)) {}
 }
 
-void DeviceContext::recordFree(size_t bytes)
+void DeviceContext::recordFree(size_t bytes, size_t requested)
 {
+    requested_bytes.fetch_sub(requested);
+    total_requested_freed_bytes.fetch_add(requested);
+    allocation_count.fetch_sub(1);
+    total_free_count.fetch_add(1);
     allocated_bytes.fetch_sub(bytes);
     total_freed_bytes.fetch_add(bytes);
 }
 
 void DeviceContext::trackBuffer(VulkanBuffer* buffer)
 {
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) {
+        raise_peak(peak_buffer_count, buffer_count.fetch_add(1) + 1);
+        total_buffer_count.fetch_add(1);
+        total_buffer_bytes.fetch_add(buffer->size());
+    }
     std::lock_guard<std::mutex> lock(live_mutex);
     buffer->live_next_ = live_head;
     if (live_head != nullptr) live_head->live_prev_ = buffer;
     live_head = buffer;
 }
 
+void DeviceContext::recordBufferFree(VulkanBuffer* buffer)
+{
+    buffer_count.fetch_sub(1);
+    total_buffer_free_count.fetch_add(1);
+    total_buffer_freed_bytes.fetch_add(buffer->size());
+}
+
 void DeviceContext::untrackBuffer(VulkanBuffer* buffer)
 {
+    // a spilled buffer leaves the stats when its tensor is freed, as it does reservedBytes(), not when destroyed after the flush
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported() && buffer->deviceLocal()) recordBufferFree(buffer);
     std::lock_guard<std::mutex> lock(live_mutex);
     if (buffer->live_prev_ != nullptr) buffer->live_prev_->live_next_ = buffer->live_next_;
     else live_head = buffer->live_next_;
