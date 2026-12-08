@@ -1,6 +1,6 @@
 # torchvulkan for RDNA2 (RX 6000) image, video and music generation
 
-This branch, `rdna2/combined`, is **unofficial**. It is upstream torchvulkan's main branch (as of 3afcd4f, 2026-12-07) with four open pull requests and four changes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. Two pull requests this branch carried, #94 and #117, have since been merged upstream, and now come from upstream main. Use the official release if you want a supported build.
+This branch, `rdna2/combined`, is **unofficial**. It is the torchvulkan 0.3.1 release (2026-12-07) with four open pull requests and four changes not yet submitted upstream merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. Two pull requests this branch carried, #94 and #117, are now part of 0.3.1. Use the official release (`pip install torchvulkan`) if you want a supported build: it already includes #94's float16 speedup, which is most of the gain over 0.3.0 shown below. This guide hasn't measured the branch against 0.3.1 yet.
 
 RDNA2 has no matrix cores and only partial ROCm support (gfx1030). These changes make torchvulkan, which runs on plain Vulkan through Mesa's RADV driver, as fast as or faster than ROCm on an RX 6900 XT for the image and video models below. For the music models, see [Music](#music-ace-step-15-and-yue2).
 
@@ -35,7 +35,7 @@ RX 6900 XT (16 GB), Linux, Mesa 26.3.1 RADV. Same ComfyUI commit, workflows and 
 | SDXL (Illustrious checkpoint), 1024², CFG 6 | 0.51 | 0.56 | **0.47–0.48** | 1.07× faster ¹ |
 | Flux 2 Klein 9B, fp8, 1024², 4 steps | 3.4–3.75 | 3.85 | **3.1–3.4** | even |
 
-For comparison, torchvulkan 0.3.0 without these PRs: Wan 25.8, Anima 3.00, SDXL 1.12, Klein 12.3. Krea 2 wasn't measured on 0.3.0: it filled VRAM and crashed the desktop compositor, which is the bug #119 fixes.
+For comparison, torchvulkan 0.3.0, before #94 and these PRs: Wan 25.8, Anima 3.00, SDXL 1.12, Klein 12.3. Krea 2 wasn't measured on 0.3.0: it filled VRAM and crashed the desktop compositor, which is the bug #119 fixes.
 
 ¹ Per image, SDXL's fp32 VAE decode is ~1 s slower than ROCm's. With the fp16-fix VAE (see Tips below), a 10-step image takes 6.5 s.
 
