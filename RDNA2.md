@@ -1,4 +1,4 @@
-# torchvulkan for RDNA2 (RX 6000) image, video and music generation
+# torchvulkan for RDNA2 (RX 6000) image, video and music generation, and LoRA training
 
 This branch, `rdna2/combined`, is **unofficial**. It is the torchvulkan 0.3.1 release (2026-12-07), updated to upstream main as of #131, with four open pull requests and six changes not in an open pull request merged in, so that RX 6000 owners can try them in ComfyUI before they are reviewed and released. Two pull requests this branch carried, #94 and #117, are now part of 0.3.1. Use the official release (`pip install torchvulkan`) if you want a supported build: it already includes #94's float16 speedup, which is most of the gain over 0.3.0 shown below. This guide hasn't measured the branch against 0.3.1 yet.
 
@@ -47,7 +47,7 @@ For comparison, torchvulkan 0.3.0, before #94 and these PRs: Wan 25.8, Anima 3.0
 
 **TunableOp** doesn't help on gfx1030. Its hipBLASLt candidates fail because hipBLASLt has no gfx1030 kernels. With `PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0`, SDXL tuned to 0.50 s/step against 0.51, and tuning Klein crashed the process with a GPU memory fault.
 
-Anima and SDXL images are 29–44 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. The few-row matmul kernel left every model in the table, and MiniMax H3, at the same speed (each run with it off and on, same build). It changes their outputs only by rounding: images 36–45 dB from the old kernels', the same spread as between two sessions with the old kernels (33–44 dB); MiniMax H3 22–27 dB, the same as between Vulkan and ROCm. Against a float64 reference its results are more accurate than the old kernels' (on MiniMax H3's few-row calls, relative error 1e-7–5e-7 against 1e-6–8e-6). `tests/test_pytorch_ops.py` and the group-norm and upsample tests: 5916 passed, 90 skipped, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main and the 0.3.0 release). After upstream main 3afcd4f (with #94's final version and #117) was merged in, every workflow in this guide (the table above, MiniMax H3, ACE-Step and YuE2) ran at the same warm speed as before the merge. Images and video frames are 26–42 dB from the previous build's (MiniMax H3 22–27 dB) and ACE-Step audio 38–40 dB. YuE2 gave the identical song for one seed and a different take for the other, as a sampling language model can when its matmuls round differently; rerun, the new build reproduced both exactly. The tests above give the same result on it.
+Anima and SDXL images are 29–44 dB PSNR from ROCm's (same seeds, 10 and 20 steps), the same as with this branch's previous version; SDXL images, Klein images and Wan frames are pixel-identical to the previous version's. The few-row matmul kernel left every model in the table, and MiniMax H3, at the same speed (each run with it off and on, same build). It changes their outputs only by rounding: images 36–45 dB from the old kernels', the same spread as between two sessions with the old kernels (33–44 dB); MiniMax H3 22–27 dB, the same as between Vulkan and ROCm. Against a float64 reference its results are more accurate than the old kernels' (on MiniMax H3's few-row calls, relative error 1e-7–5e-7 against 1e-6–8e-6). `tests/test_pytorch_ops.py` and the group-norm and upsample tests: 5916 passed, 90 skipped, 1 failed (`grid_sampler_2d` float64, which also fails on upstream main and the 0.3.0 release). After upstream main 3afcd4f (with #94's final version and #117) was merged in, every workflow in this guide (the table above, MiniMax H3, ACE-Step and YuE2) ran at the same warm speed as before the merge. Images and video frames are 26–42 dB from the previous build's (MiniMax H3 22–27 dB) and ACE-Step audio 38–40 dB. YuE2 gave the identical song for one seed and a different take for the other, as a sampling language model can when its matmuls round differently; rerun, the new build reproduced both exactly. The tests above give the same result on it. After upstream main c73a4d2 (#131) and the float32 autocast and float16 antialias fixes were merged in, `tests/test_pytorch_ops.py` gave the same result (5817 passed, 86 skipped, the same 1 failure) and the fixes' own tests passed (19). That build was checked with the tools and training below, not yet with the models in the table above.
 
 ## Build
 
@@ -168,6 +168,47 @@ Setup notes:
 - On ROCm, YuE2's int8 checkpoint also needs [ComfyUI#17919](https://github.com/Comfy-Org/ComfyUI/pull/17919) or another way to keep ComfyUI off hipBLASLt's int8 path, which fails on gfx1030 (see "int8 models"). The ROCm figures above used a switch that makes ComfyUI dequantize int8 weights instead ([`rdna2/lab/nodes/lab_int8_mode.py`](rdna2/lab/nodes/lab_int8_mode.py)).
 - Keep `vulkan_linear_fix.py` at its default (`params`). Its `full` mode transposes every per-call weight, and the node's fp16 copies count as such: YuE2's language model ran ~2.5× slower with it.
 
+## Other ComfyUI tools: frame interpolation, segmentation, face landmarks
+
+These use `grid_sample` and resizing rather than large matmuls. Same photo, ComfyUI's own nodes, warm runs, seconds per run; ROCm is the official 7.14 wheel as above, and the CPU result is the reference:
+
+| Tool | this branch | ROCm 7.14 | CPU | this branch vs CPU |
+| --- | --- | --- | --- | --- |
+| FILM frame interpolation (4× between two frames) | 1.26 | 0.75 | 14.2 | 57.8–59.4 dB PSNR (ROCm: 57.3–58.6) |
+| SAM3.1 segmentation (text prompts, 3 objects) | **3.01** | 3.01 | 86.5 | masks 98.8–99.2% IoU (ROCm: 99.8–99.99%) |
+| MediaPipe face landmarks (mask + mesh) | 0.25 | 0.25 | 0.25 | identical |
+
+SAM3 needs the float16 antialias fix in this branch; on torchvulkan 0.3.x every detection fails with `"upsample" not implemented for 'Half'`. Its masks differ from the CPU's in 0.1–0.3% of pixels, almost all within 3 px of an object's edge. SAM3.1 runs from ComfyUI's own `sam3.1_multiplex_fp16.safetensors` through the regular checkpoint loader; an older SAM3 file in a different layout failed to load here with a `text_projection` size mismatch.
+
+## LoRA training (kohya sd-scripts)
+
+[kohya sd-scripts](https://github.com/kohya-ss/sd-scripts) trains an Anima LoRA on this branch as fast as on ROCm. Anima LoRA, 48 images at 768 px, batch 1, LoRA dim 16, AdamW, `--mixed_precision fp16 --gradient_checkpointing`, same seed and settings on both:
+
+| | s/step (steps 10–20) | 10 epochs, 1440 steps | final loss |
+| --- | --- | --- | --- |
+| torchvulkan 0.3.0 | 9.1 | not run | NaN from step 1: nothing is learned |
+| this branch | **2.7** | 66.4 min (2.77 s/step) | 0.040 |
+| ROCm 7.2 (torch 2.14.1) | 2.8 | 65.3 min (2.72 s/step) | 0.036 |
+
+Both full-run LoRAs drew the character correctly in 24 of 24 test images (6 prompts × 4 seeds, checked with the WD14 tagger for the character's hair colours, glasses and eye colour).
+
+The NaN on 0.3.0 is the float32 autocast fix in this branch's table. Anima keeps part of each block in float32 with `torch.autocast(dtype=torch.float32)` inside its float16 region; torchvulkan 0.3.x didn't list float32 as an autocast dtype, so PyTorch ignored those regions with only a warning (`... Disabling autocast`), a gate × attention product went past float16's limit, and the loss was NaN from the first step. sd-scripts then skips every optimizer step but still finishes and saves a LoRA whose weights are all zero. If a run on another build shows `avr_loss=nan`, that's this.
+
+Setup, in the sd-scripts folder, with Python 3.12:
+
+1. Make a venv with the CPU PyTorch and this branch, as in [Build](#build), then `pip install -r requirements.txt`. torch is already satisfied, so nothing replaces the CPU build.
+2. accelerate only allows fp16 mixed precision on a fixed list of devices, written inside `Accelerator.__init__`. Add vulkan to it once (the launcher below prints this command if it's missing):
+   ```bash
+   sed -i 's/supported_device = ("xpu",/supported_device = ("vulkan", "xpu",/' "$(python -c 'import accelerate.accelerator as a; print(a.__file__)')"
+   ```
+3. Train through [`rdna2/sd-scripts/sdscripts_vulkan.py`](rdna2/sd-scripts/sdscripts_vulkan.py) with plain `python`, not `accelerate launch`, followed by the usual script and arguments:
+   ```bash
+   python /path/to/torchvulkan/rdna2/sd-scripts/sdscripts_vulkan.py anima_train_network.py --mixed_precision fp16 --gradient_checkpointing ...
+   ```
+   It points accelerate and its GradScaler at the vulkan device and teaches sd-scripts' memory helpers about it. It also waits for the GPU after each Anima block: without that, one training step can be a single GPU submission of several seconds, and on Linux amdgpu resets the GPU after 2 s, which can hang the desktop. `VK_BLOCK_SYNC=0` turns the waiting off; its cost wasn't measured. On a torchvulkan without the float32 fix it also adds float32 to the autocast list, so it works with 0.3.x releases too.
+
+Only Anima LoRA training was tested.
+
 ## Other Vulkan options
 
 Measured on the same card, models, prompts, seeds and settings (warm runs, s/step):
@@ -197,6 +238,8 @@ stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on 
 - **[softcookiepp](https://github.com/softcookiepp)**, for [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681), which brings torchvulkan into ComfyUI upstream.
 - **[cunderw](https://github.com/cunderw)**, for [ComfyUI PR #17374](https://github.com/Comfy-Org/ComfyUI/pull/17374), which the YuE2 results use.
 - **xpnrt** (Reddit), for the Windows build steps and RX 6800 results.
+- **[kohya-ss](https://github.com/kohya-ss/sd-scripts)**, for sd-scripts, and **[SmilingWolf](https://huggingface.co/SmilingWolf)**, for the WD14 tagger used to check the trained LoRAs.
+- **Google** (FILM, MediaPipe) and **Meta** (SAM 3), for the models in "Other ComfyUI tools".
 - **PoizoneHelp** (Reddit) and **[misakaai-dev](https://github.com/misakaai-dev)**, for questioning the ROCm baseline, which corrected the Wan result.
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** and its contributors. The device patch follows ComfyUI's existing XPU/NPU/MLU backends.
 - **[city96](https://github.com/city96/ComfyUI-GGUF)** (ComfyUI-GGUF, used for Wan) and **[calcuis](https://github.com/calcuis/gguf)** (gguf, used for Krea 2).
