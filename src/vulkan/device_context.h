@@ -139,5 +139,4 @@ private:
     std::mutex live_mutex;
     VulkanBuffer* live_head = nullptr;
     size_t driverBudget();
-    void waitForReleasedMemory(size_t pre_free_budget, size_t size);
 };
