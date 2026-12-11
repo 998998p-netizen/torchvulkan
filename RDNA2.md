@@ -119,6 +119,25 @@ Warm runs at 1024², dequantized int8 on both sides, s/step:
 
 On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% on Vulkan, and nothing is gained on ROCm. For Krea 2, the GGUF is faster on both. Z-Image is the one model here where ROCm finishes a whole image first (19.0 s vs 26.7 s for 8 steps, bf16): Vulkan's steps are faster, but its text-encoder, loading and VAE time outweigh them at 8 steps. The images match across backends (Z-Image 43 dB, Krea 2 24 dB, same picture). One SDXL int8 checkpoint gave black images (fp16) or noise (fp32) on both backends. Its scales look per-row but aren't marked as such, so it's probably the file, not the backend.
 
+## MOSS-Image (text and layouts)
+
+MOSS-Image is a 5B image model that is good at rendering text and at following a layout of boxes. ComfyUI allows only bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32. [`rdna2/comfyui_nodes/moss_image_fp16.py`](rdna2/comfyui_nodes/moss_image_fp16.py) lets it compute in fp16. Unlike MiniMax H3, plain fp16 gave clean images in every run here, so nothing is scaled (its value ranges weren't measured). Copy it into `custom_nodes`; it needs no workflow change, and `MOSS_IMAGE_FP16=off` turns it off.
+
+ComfyUI's text-to-image template (1024², 25 steps, CFG 2.5), Comfy-Org's int8 files, the node on both backends, Mesa 26.3.2:
+
+| | ROCm 7.14 + node | this branch + node |
+| --- | --- | --- |
+| s/step, warm | 6.43 | **4.73** |
+| whole image, warm | 161 s | **119 s** |
+| whole image, first run after starting ComfyUI | 181 s | **132 s** |
+
+On this branch at 512², fp16 ran at 2.57 s/step against 4.18 in fp32, and the two images are 37.5 dB apart. The layout template (`image_moss_image_t2i_bboxes`, a poster with a title, a small label, a paragraph and two quotes in their own boxes) rendered every word correctly in fp16, at 5.1 s/step with its skip-layer guidance. The same seed gives a different image on each backend, because the templates' `er_sde` sampler draws its noise from the GPU's random number generator.
+
+- Files from [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image): `moss_image_sft_int8_convrot.safetensors` (5.4 GB), `qwen3.5_9b_int8_convrot.safetensors` (9.75 GB) and `flux2-vae_small.safetensors`. The templates name the `qwen3.5_9b_w4a8_gptq` text encoder; pick the int8 one in their text encoder loader instead (the w4a8 file wasn't tested).
+- Start ComfyUI with `--reserve-vram 2`. Without it, at 1024², the first image after a prompt change ran out of VRAM in the VAE decode: ComfyUI kept 3 GB of the text encoder loaded, which left too little for decoding.
+- On ROCm, ComfyUI's default int8 path fails on gfx1030 (see "int8 models"). The ROCm figures above used [`rdna2/lab/nodes/lab_int8_mode.py`](rdna2/lab/nodes/lab_int8_mode.py) to dequantize instead, as this branch does.
+- The templates' optional LLM prompt enhancer, and the edit and color/depth-control templates, weren't tested.
+
 ## MiniMax H3 (video + audio)
 
 MiniMax H3 runs on a 16 GB RX 6900 XT. ComfyUI only allows bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32, where torchvulkan is much slower than in fp16. Plain fp16 overflows to NaN. [`rdna2/comfyui_nodes/minimax_h3_fp16.py`](rdna2/comfyui_nodes/minimax_h3_fp16.py) runs the four large linear layers of each block in fp16 and keeps the rest in fp32. Two of those layers exceed fp16's range, so their inputs are scaled down by a power of two first, which is exact. On Vulkan it also waits for the GPU after each block; without that, torchvulkan queues so far ahead that a 768×432 clip spills VRAM to system RAM and runs 2.7× slower ([#77](https://github.com/zainsharief/torchvulkan/issues/77)). With the node, this branch was faster than ROCm at both sizes tested. Start ComfyUI with `--reserve-vram 3`: without it, the first run spilled 7.5 GB to system RAM and ran at 6.9 s/step instead of 4.8.
