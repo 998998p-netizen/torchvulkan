@@ -22,9 +22,7 @@ public:
     VulkanBuffer(const VulkanBuffer&) = delete;
     VulkanBuffer& operator=(const VulkanBuffer&) = delete;
 
-    // host_memory: put a DEVICE_ONLY buffer in a memory type that isn't device-local (system RAM the GPU reads
-    // over PCIe), for allocations past the VRAM budget. Unified memory has no such type and is unaffected.
-    VkResult createBuffer(size_t size, MemoryUsage usage, bool host_memory = false);
+    VkResult createBuffer(size_t size, MemoryUsage usage);
     VkResult importHostPointer(void* ptr, size_t count);
 
     void* data() { return mappedData_; }
