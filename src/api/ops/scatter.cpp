@@ -42,11 +42,15 @@ void dispatch_scatter_shader(
     const at::Tensor& keys,
     const at::Tensor& order,
     ScatterMode mode,
-    bool include_self)
+    bool include_self,
+    int64_t inner = 1)
 {
     // an empty output has no buffer to address
     uint64_t count = keys.numel();
-    if (count == 0 || out.numel() == 0) return;
+    if (count == 0 || inner == 0 || out.numel() == 0) return;
+    uint64_t threads = count * static_cast<uint64_t>(inner);
+    // the kernel splits a thread's 32-bit index into key and element
+    TORCH_CHECK(threads <= std::numeric_limits<uint32_t>::max(), "torchvulkan [ERROR]: a scatter of ", threads, " elements is too large for one dispatch.");
 
     DeviceContext* device = get_device_context(out);
     at::ScalarType dtype = out.scalar_type();
@@ -64,7 +68,8 @@ void dispatch_scatter_shader(
        .push(get_tensor_address(src))
        .push(get_tensor_address(keys))
        .push(order.defined() ? get_tensor_address(order) : uint64_t(0))
-       .push(count);
+       .push(count)
+       .push(static_cast<uint64_t>(inner));
 
     std::vector<at::Tensor> reads = {self, src, keys};
     if (order.defined()) reads.push_back(order);
@@ -76,7 +81,7 @@ void dispatch_scatter_shader(
         pcs.build(),
         /* read = */ reads,
         /* write = */ {out},
-        get_group_count(count, workgroupSizeX), 1, 1
+        get_group_count(threads, workgroupSizeX), 1, 1
     );
 }
 
@@ -111,10 +116,13 @@ at::Tensor as_kernel_dtype(const at::Tensor& t, at::ScalarType kernel, ScatterMo
     return is_copy(mode) ? t.view(kernel) : t.to(kernel);
 }
 
-// in_place writes into a contiguous self of the kernel's dtype: the kernel touches only the keyed elements
+// in_place writes into a contiguous self of the kernel's dtype: the kernel touches only the keyed elements.
+// inner > 1: each key addresses a row of inner contiguous elements of self, and src holds a row per key (a real
+// dtype only). order, when defined, is the stable sort already done for keys, which are then sorted
 at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at::Tensor& src, ScatterMode mode, bool include_self,
-                        bool in_place = false)
+                        bool in_place = false, int64_t inner = 1, const at::Tensor& order = at::Tensor())
 {
+    TORCH_INTERNAL_ASSERT((inner == 1 && !order.defined()) || (!self.is_complex() && mode != ScatterMode::DIRECT));
     at::ScalarType dtype = self.scalar_type();
     // complex sums and means are linear: each of the real and imaginary planes on its own
     if (self.is_complex() && (mode == ScatterMode::SUM || mode == ScatterMode::MEAN)) {
@@ -164,12 +172,15 @@ at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at
     at::Tensor result = direct ? base : base.clone();
     at::Tensor flat_keys = keys.reshape({-1}).to(at::kLong).contiguous();
     at::Tensor values = as_kernel_dtype(src.to(dtype).reshape({-1}).contiguous(), kernel, mode);
+    TORCH_INTERNAL_ASSERT(values.numel() == flat_keys.numel() * inner && (!order.defined() || order.numel() == flat_keys.numel()));
     if (flat_keys.numel() > 0) {
         if (mode == ScatterMode::DIRECT) {
             dispatch_scatter_shader(result, base, values, flat_keys, at::Tensor(), mode, include_self);
+        } else if (order.defined()) {
+            dispatch_scatter_shader(result, base, values, flat_keys, order.contiguous(), mode, include_self, inner);
         } else {
-            auto [sorted, order] = at::sort(flat_keys, /*stable=*/true, /*dim=*/0, /*descending=*/false);
-            dispatch_scatter_shader(result, base, values, sorted.contiguous(), order.contiguous(), mode, include_self);
+            auto [sorted, sort_order] = at::sort(flat_keys, /*stable=*/true, /*dim=*/0, /*descending=*/false);
+            dispatch_scatter_shader(result, base, values, sorted.contiguous(), sort_order.contiguous(), mode, include_self, inner);
         }
     }
     if (direct) return self;
@@ -241,6 +252,24 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
         if (mode == ScatterMode::LAST) cpu.scatter_(dim, idx.cpu(), values.cpu());
         else cpu.scatter_reduce_(dim, idx.cpu(), values.cpu(), mode == ScatterMode::SUM ? "sum" : mode == ScatterMode::PROD ? "prod" : mode == ScatterMode::MEAN ? "mean" : mode == ScatterMode::AMAX ? "amax" : "amin", include_self);
         return cpu.to(self.device()).view(self.sizes());
+    }
+
+    // An index expanded (stride 0) over trailing dims as wide as self's gives every element of such a row the same
+    // key: key whole rows, so the sort is that many times shorter (a gather's backward, e.g. Reformer's index expanded
+    // over a 64-wide head dim: 196,608 keys instead of 12.6M)
+    int64_t rows_ndim = ndim;
+    while (rows_ndim - 1 > dim && idx.dim() == ndim && (idx.stride(rows_ndim - 1) == 0 || idx.size(rows_ndim - 1) == 1) &&
+           idx.size(rows_ndim - 1) == s.size(rows_ndim - 1)) {
+        rows_ndim--;
+    }
+    int64_t inner = c10::multiply_integers(s.sizes().slice(rows_ndim));
+    constexpr int64_t row_chunk = int64_t(1) << 25;
+    if (inner > 1 && !s.is_complex() && idx.numel() / inner <= row_chunk) {
+        at::Tensor rows = idx;
+        while (rows.dim() > rows_ndim) rows = rows.select(rows_ndim, 0);
+        at::Tensor keys = scatter_keys(rows, dim, s.sizes().slice(0, rows_ndim));
+        at::Tensor result = scatter_into(s, keys, values.contiguous(), mode, include_self, write_self, inner);
+        return result.view(self.sizes());
     }
 
     // a large scatter in slices along another dim: an int64 key per element and its sort would take ~24 bytes each.
@@ -353,6 +382,20 @@ at::Tensor index_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor
     at::Tensor expanded = idx.view(index_view).expand(slice_shape);
 
     at::Tensor values = source.dim() == 0 && source.numel() == 1 ? source.expand(slice_shape) : source.reshape(slice_shape);
+    if (!s.is_complex()) {
+        // self as rows (outer, size, inner): the index picks a row of inner elements in each outer slice. Sort the k
+        // index values once and key whole rows, instead of sorting a key per element (BigBird's index_select
+        // backward: 2016 keys instead of 8.3M). Sorted keys o * size + sorted[r] go with source rows o * k + perm[r]
+        int64_t k = idx.numel();
+        int64_t outer = c10::multiply_integers(s.sizes().slice(0, dim));
+        int64_t inner = c10::multiply_integers(s.sizes().slice(dim + 1));
+        auto [sorted, perm] = at::sort(idx, /*stable=*/true, /*dim=*/0, /*descending=*/false);
+        at::Tensor base = at::arange(outer, idx.options()).view({outer, 1});
+        at::Tensor keys = at::add(at::mul(base, s.size(dim)), sorted.reshape({1, k})).reshape({-1});
+        at::Tensor order = at::add(at::mul(base, k), perm.reshape({1, k})).reshape({-1});
+        at::Tensor result = scatter_into(s, keys, values.contiguous(), mode, include_self, /*in_place=*/false, inner, order);
+        return result.view(self.sizes());
+    }
     at::Tensor result = scatter_into(s, scatter_keys(expanded, dim, s.sizes()), values.contiguous(), mode, include_self);
     return result.view(self.sizes());
 }
