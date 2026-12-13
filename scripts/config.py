@@ -206,6 +206,9 @@ KERNELS = [
     Kernel('sort', 'ops/sort.slang', [
         Entry('sort_main', ALL_DTYPES),
     ]),
+    Kernel('radix_sort', 'ops/radix_sort.slang', [
+        Entry('radix_sort_main', DTYPES + EMULATED_FLOATS),
+    ]),
     Kernel('scatter', 'ops/scatter.slang', [
         Entry('scatter_main', ALL_DTYPES),
     ]),
