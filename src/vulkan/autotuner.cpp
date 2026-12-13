@@ -145,6 +145,7 @@ const TuneConfig& Autotuner::select(
         try {
             TuneDispatch d = build(cached);
             cached.ns = first_look(d) + d.extra_ns;
+            cached.groups = uint64_t(d.groupX) * d.groupY * d.groupZ;
         } catch (const c10::Error&) {
             // left unknown
         }
@@ -155,6 +156,10 @@ const TuneConfig& Autotuner::select(
     }
 
     TuneConfig best = fastest(space, build);
+    if (!best.empty()) {
+        TuneDispatch d = build(best);
+        best.groups = uint64_t(d.groupX) * d.groupY * d.groupZ;
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto [it, inserted] = results_.emplace(key, std::move(best));
@@ -180,8 +185,10 @@ void Autotuner::load()
         TuneConfig config;
         for (uint32_t value; fields >> std::dec >> value;) config.values.push_back(value);
         fields.clear();
-        std::string ns;
-        if (fields >> ns && ns.rfind("ns=", 0) == 0) config.ns = std::strtod(ns.c_str() + 3, nullptr);
+        for (std::string field; fields >> field;) {
+            if (field.rfind("ns=", 0) == 0) config.ns = std::strtod(field.c_str() + 3, nullptr);
+            if (field.rfind("groups=", 0) == 0) config.groups = std::strtoull(field.c_str() + 7, nullptr, 10);
+        }
         stored_[{hash, tuned_id}] = std::move(config);
     }
 }
@@ -195,6 +202,7 @@ void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
     line << std::hex << hash << ' ' << tuned_id << std::dec;
     for (uint32_t value : config.values) line << ' ' << value;
     if (config.ns > 0 && std::isfinite(config.ns)) line << " ns=" << static_cast<uint64_t>(config.ns);
+    if (config.groups > 0) line << " groups=" << config.groups;
     line << '\n';
 
     // appended in one write, so processes tuning at the same time interleave whole lines

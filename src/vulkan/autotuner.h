@@ -15,6 +15,7 @@ struct TuneConfig
 {
     std::vector<uint32_t> values;
     double ns = 0; // one dispatch at the tuned size; 0 when unknown (an entry cached before it was recorded)
+    uint64_t groups = 0; // that dispatch's workgroups, to scale ns to a dispatch of another size; 0 when unknown
     uint32_t operator[](size_t i) const { return values[i]; }
     bool empty() const { return values.empty(); }
 };

@@ -143,7 +143,18 @@ inline bool fits_workgroup_size(const DeviceContext* device, uint64_t threads, u
     return !device->support_subgroup_control || threads <= static_cast<uint64_t>(subgroupSize) * device->max_workgroup_subgroups;
 }
 
-inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
+// a dispatch's expected time from its tuned config, scaled to its grid: the tuned dispatch may have been a
+// different size in the same tuning bucket, or this one a slice or batch chunk of it; 0 when unknown
+inline double tuned_ns(const TuneConfig& config, const TuneDispatch& d)
+{
+    if (config.ns <= 0) return 0;
+    if (config.groups == 0) return config.ns;
+    return config.ns * static_cast<double>(uint64_t(d.groupX) * d.groupY * d.groupZ) / static_cast<double>(config.groups);
+}
+
+// estimate_ns: the dispatch's expected GPU time (tuned_ns), so the shader manager can end a submission before it
+// runs long enough to trip a GPU watchdog; 0 lets it guess from the bytes the dispatch touches
+inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d, double estimate_ns = 0)
 {
     device->shader_manager->dispatchShader(
         d.key,
@@ -153,7 +164,8 @@ inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
         /* read = */ d.read,
         /* write = */ d.write,
         d.groupX, d.groupY, d.groupZ,
-        d.baseX
+        d.baseX,
+        estimate_ns
     );
 }
 

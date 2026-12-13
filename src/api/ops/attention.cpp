@@ -718,7 +718,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
             TuneDispatch d = attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0));
             d.baseX = static_cast<uint32_t>(x0);
             d.groupX = static_cast<uint32_t>(std::min(per_slice, row_blocks - x0));
-            dispatch_tuned_shader(device, d);
+            dispatch_tuned_shader(device, d, tuned_ns(config, d));
             if (slices > 1) device->flush();
         }
     }
@@ -898,7 +898,8 @@ bool run_backward(
     if (config.empty()) return false;
 
     for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        dispatch_tuned_shader(device, attention_backward_dispatch(mode, a, config, dout, lse, delta, grad_a, grad_b, b0, std::min(max_batch, a.B - b0)));
+        TuneDispatch d = attention_backward_dispatch(mode, a, config, dout, lse, delta, grad_a, grad_b, b0, std::min(max_batch, a.B - b0));
+        dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }
     return true;
 }

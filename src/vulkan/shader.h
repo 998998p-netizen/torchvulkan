@@ -84,7 +84,8 @@ public:
         at::TensorList readTensors,
         at::TensorList writeTensors,
         uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t baseX = 0
+        uint32_t baseX = 0,
+        double estimate_ns = 0 // the dispatch's expected GPU time; 0 estimates it from the bytes it touches
     );
 
     void dispatchCopy(
@@ -129,8 +130,17 @@ private:
 
     static constexpr size_t MIN_PENDING_BYTES_FLUSH_THRESHOLD = 256ull << 20;
     static constexpr size_t MAX_PENDING_OPS = 512;
+    // amdgpu resets a compute job (one submission) that runs past its lockup timeout, 2 s by default on Linux, however
+    // short each dispatch in it is; so a submission also ends before its operations' expected time passes this
+    static constexpr double MAX_PENDING_NS = 250e6;
+    // a dispatch given no expected time is assumed to move its bytes no faster than this (memory-bound kernels)
+    static constexpr double UNTIMED_BYTES_PER_NS = 50.0;
     std::unordered_set<uint64_t> pending_buffers;
     size_t pending_bytes = 0;
+    double pending_ns = 0;
+    double pending_given_ns = 0; // the part of pending_ns the callers estimated, for TORCHVULKAN_SUBMIT_LOG
+
+    void addPendingTime(const OpInfo& info, double estimate_ns);
 
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;

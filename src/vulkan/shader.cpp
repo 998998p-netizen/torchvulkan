@@ -4,6 +4,8 @@
 #include <c10/core/impl/COW.h>
 #include "vulkan_context.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 
@@ -104,10 +106,24 @@ void VulkanShaderManager::submit()
     operations.clear();
     release_after_flush.clear();
     pending_buffers.clear();
+    const size_t batch_bytes = pending_bytes;
+    const double batch_ns = pending_ns, batch_given_ns = pending_given_ns;
     pending_bytes = 0;
+    pending_ns = 0;
+    pending_given_ns = 0;
+
+    // LAB: one line per submission, to check the estimates against the time it takes (dispatch waits for the fence)
+    static const bool log_submits = std::getenv("TORCHVULKAN_SUBMIT_LOG") != nullptr;
+    const auto start = std::chrono::steady_clock::now();
 
     // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
     dispatcher.dispatch(batch);
+
+    if (log_submits) {
+        const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::cerr << "torchvulkan submit: " << batch.size() << " ops, " << (batch_bytes >> 20) << " MB, estimated " << batch_ns / 1e6
+                  << " ms (given " << batch_given_ns / 1e6 << "), took " << took << " ms\n";
+    }
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
     device->trimToBudget();
@@ -179,11 +195,13 @@ void VulkanShaderManager::dispatchShader(
     at::TensorList readTensors,
     at::TensorList writeTensors,
     uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t baseX)
+    uint32_t baseX,
+    double estimate_ns)
 {
     OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX);
 
     std::lock_guard<std::mutex> lock(record_mutex_);
+    addPendingTime(*info, estimate_ns); // before the metadata: a submission here resets the metadata buffer
     if (pushConstants.metadata != nullptr) {
         uint64_t address = registerMetadata(*pushConstants.metadata);
         std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
@@ -305,6 +323,23 @@ double VulkanShaderManager::getTimestamp(
     return static_cast<double>(elapsed) / runs * device->properties.limits.timestampPeriod;
 }
 
+void VulkanShaderManager::addPendingTime(const OpInfo& info, double estimate_ns)
+{
+    // assume active mutex
+    double ns = estimate_ns;
+    if (ns <= 0) {
+        double bytes = 0;
+        for (const MemoryRange& range : info.inputs) bytes += static_cast<double>(range.byte_size);
+        for (const MemoryRange& range : info.outputs) bytes += static_cast<double>(range.byte_size);
+        ns = bytes / UNTIMED_BYTES_PER_NS;
+    }
+    // what's pending goes first if this would take the submission past its time; a dispatch longer than that on
+    // its own still runs, alone (long tuned kernels are split by their callers)
+    if (!operations.empty() && pending_ns + ns > MAX_PENDING_NS) submit();
+    pending_ns += ns;
+    if (estimate_ns > 0) pending_given_ns += ns;
+}
+
 void VulkanShaderManager::trackPending(const MemoryRange& range)
 {
     // assume active mutex
@@ -338,6 +373,7 @@ void VulkanShaderManager::dispatchCopy(
     info->outputs.push_back(MemoryRange{reinterpret_cast<uint64_t>(dst), dstOffset, count});
 
     std::lock_guard<std::mutex> lock(record_mutex_);
+    addPendingTime(*info, 0);
     for (const MemoryRange& range : info->inputs) trackPending(range);
     for (const MemoryRange& range : info->outputs) trackPending(range);
     operations.push_back(std::move(info));

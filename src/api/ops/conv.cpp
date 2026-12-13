@@ -655,7 +655,8 @@ bool dispatch_conv_coop_shader(
 
     int64_t per_dispatch = items_per_dispatch(config);
     for (int64_t item0 = 0; item0 < p.n; item0 += per_dispatch) {
-        dispatch_tuned_shader(device, make_dispatch(config, item0, std::min(per_dispatch, p.n - item0)));
+        TuneDispatch d = make_dispatch(config, item0, std::min(per_dispatch, p.n - item0));
+        dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }
     return true;
 }
@@ -679,10 +680,18 @@ void dispatch_conv_shader(
     MetadataBuilder metadataBuilder = conv_metadata(p);
     Metadata metadata = metadataBuilder.build();
 
+    // not tuned, so its expected time comes from its multiply-adds: 2 per weight element per output position, at a
+    // rate well under what implicit GEMM reaches on current GPUs (~10 TFLOPS on an RX 6900 XT)
+    constexpr double CONV_SIMD_FLOPS_PER_NS = 4000;
+    double positions = 1;
+    for (int64_t size : p.out) positions *= static_cast<double>(size);
+    const double flops_per_item = 2 * positions * static_cast<double>(weight.numel());
+
     int64_t items_per_dispatch = conv_simd_items(mode, p, x);
     for (int64_t item0 = 0; item0 < p.n; item0 += items_per_dispatch) {
         int64_t items = std::min(items_per_dispatch, p.n - item0);
-        dispatch_tuned_shader(device, conv_simd_dispatch(mode, p, x, weight, y, bias, reads, writes, metadata, splits, chunk, item0, items));
+        dispatch_tuned_shader(device, conv_simd_dispatch(mode, p, x, weight, y, bias, reads, writes, metadata, splits, chunk, item0, items),
+            flops_per_item * static_cast<double>(items) / CONV_SIMD_FLOPS_PER_NS);
     }
 }
 
@@ -935,7 +944,8 @@ bool dispatch_winograd_coop_shader(
     );
     if (config.empty()) return false;
 
-    dispatch_tuned_shader(device, make_dispatch(config));
+    TuneDispatch d = make_dispatch(config);
+    dispatch_tuned_shader(device, d, tuned_ns(config, d));
     return true;
 }
 
