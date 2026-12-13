@@ -222,6 +222,7 @@ at::Tensor wrap_negative(const at::Tensor& index, int64_t size)
 at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, ScatterMode mode, bool include_self,
                              bool write_self = false)
 {
+    check_same_device(self, index, src);  // a CPU index would reach the shader as host pointers
     TORCH_CHECK_INDEX(at::isIntegralType(index.scalar_type(), /*includeBool=*/false), "scatter(): Expected dtype int64 for index");
     int64_t ndim = std::max<int64_t>(self.dim(), 1);
     dim = c10::maybe_wrap_dim(dim, ndim);
@@ -364,6 +365,7 @@ at::Tensor& scatter_reduce_two_out_vulkan(
 
 at::Tensor index_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, ScatterMode mode, bool include_self, bool wrap)
 {
+    check_same_device(self, index, source);
     TORCH_CHECK_INDEX(index.dim() <= 1, "index_add_(): Index is supposed to be a vector");
     TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt, "index_add_(): Expected dtype int32/int64 for index");
     int64_t ndim = std::max<int64_t>(self.dim(), 1);
@@ -555,6 +557,7 @@ at::Tensor& index_put_impl_vulkan_(at::Tensor& self, const c10::List<std::option
 
 at::Tensor& put_vulkan_(at::Tensor& self, const at::Tensor& index, const at::Tensor& source, bool accumulate)
 {
+    check_same_device(self, index, source);
     at::assert_no_internal_overlap(self);
     at::assert_no_overlap(self, index);
     at::assert_no_overlap(self, source);

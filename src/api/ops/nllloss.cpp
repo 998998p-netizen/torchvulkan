@@ -83,6 +83,7 @@ std::tuple<at::Tensor, at::Tensor> nll_loss_forward_vulkan(
     int64_t reduction,
     int64_t ignore_index)
 {
+    check_same_device(self, target, weight);
     TORCH_CHECK(self.dim() == 1 || self.dim() == 2, "torchvulkan [ERROR]: nll_loss only supports 1D (unbatched) or 2D input.");
     // nll_loss_forward_meta's checks
     TORCH_CHECK(target.dim() <= 1, "0D or 1D target tensor expected, multi-target not supported");

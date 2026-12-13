@@ -51,6 +51,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_forward(
     double momentum,
     double eps)
 {
+    check_same_device(input, weight, bias, running_mean, running_var);
     TORCH_CHECK(input.dim() >= 2, "batch_norm: expected input to have at least 2 dimensions, got ", input.dim());
     if (auto fused = torchvulkan::batch_norm_shader(input, weight, bias, running_mean, running_var, training, momentum, eps)) return *fused;
     at::ScalarType dtype = input.scalar_type();
@@ -426,6 +427,7 @@ std::tuple<at::Tensor, at::Tensor> nll_loss2d_forward_vulkan(
     int64_t reduction,
     int64_t ignore_index)
 {
+    check_same_device(self, target, weight);
     TORCH_CHECK(self.dim() == 4, "only batches of spatial inputs supported (4D tensors), but got input of dimension: ", self.dim());
     TORCH_CHECK(target.dim() == 3, "only batches of spatial targets supported (3D tensors) but got targets of dimension: ", target.dim());
     TORCH_CHECK(self.size(0) == target.size(0) && self.size(2) == target.size(1) && self.size(3) == target.size(2),

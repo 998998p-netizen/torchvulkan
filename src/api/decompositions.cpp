@@ -557,6 +557,7 @@ at::Tensor softmax_backward_vulkan(
     int64_t dim,
     at::ScalarType input_dtype)
 {
+    check_same_device(grad_output, output);
     if (grad_output.numel() == 0) return grad_output.clone();
     if (auto fused = torchvulkan::softmax_backward_shader(grad_output, output, dim, input_dtype, false)) return *fused;
 

@@ -25,6 +25,25 @@
 #include <stdexcept>
 #include <utility>
 
+// CUDA-style device check, before an op queues any work: every defined tensor argument on the first one's device.
+// extract_buffer also refuses a CPU storage, but only when a kernel binds it, after earlier dispatches may have run.
+inline void check_device_matches(const c10::Device& device, const at::Tensor& t)
+{
+    TORCH_CHECK(!t.defined() || t.device() == device, "Expected all tensors to be on the same device, but found at least two devices, ",
+                device, " and ", t.device(), "!");
+}
+
+inline void check_device_matches(const c10::Device& device, const c10::optional<at::Tensor>& t)
+{
+    if (t.has_value()) check_device_matches(device, *t);
+}
+
+template <typename... Tensors>
+inline void check_same_device(const at::Tensor& first, const Tensors&... others)
+{
+    (check_device_matches(first.device(), others), ...);
+}
+
 inline uint64_t get_tensor_address(const at::Tensor& t) 
 {
     VulkanBuffer* buffer = extract_buffer(t.storage());

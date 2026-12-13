@@ -549,6 +549,7 @@ std::tuple<at::Tensor, at::Tensor> fractional_max_pool(
     const at::Tensor& random_samples,
     const char* name)
 {
+    check_same_device(self, random_samples);
     if (dims == 2) at::native::fractional_max_pool_check_shape<2>(self, random_samples);
     else at::native::fractional_max_pool_check_shape<3>(self, random_samples);
     auto [leading, spatial] = split_spatial(self, dims, name);

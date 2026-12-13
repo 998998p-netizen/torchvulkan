@@ -74,6 +74,11 @@ inline bool is_storage_slice(const c10::DataPtr& ptr)
 
 inline VulkanBuffer* extract_buffer(const c10::Storage& storage)
 {
+    // a CPU storage's data is not a VulkanBuffer: reading it as one hands the GPU an address made of tensor data, which
+    // page-faults and resets the GPU. Ops check their arguments' devices; this catches any that don't.
+    TORCH_CHECK(storage.device_type() == c10::DeviceType::PrivateUse1,
+        "Expected all tensors to be on the same device, but a tensor on ", storage.device(),
+        " reached a vulkan kernel. Move it to the vulkan device first.");
     const c10::DataPtr& ptr = storage.data_ptr();
     if (is_storage_slice(ptr)) return extract_buffer(c10::Storage(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(static_cast<c10::StorageImpl*>(ptr.get_context()))));
     return static_cast<VulkanBuffer*>(ptr.get());
