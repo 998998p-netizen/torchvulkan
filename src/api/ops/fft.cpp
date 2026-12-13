@@ -217,13 +217,26 @@ at::Tensor fft_r2c_vulkan(const at::Tensor& self, at::IntArrayRef dim, int64_t n
     at::Tensor pairs = at::view_as_real(x);
     pairs.select(-1, 0).copy_(self);
     pairs.select(-1, 1).zero_();
-    at::Tensor result = c2c(x, dim, normalization, true);
-    if (onesided && !dim.empty()) {
-        int64_t last = c10::maybe_wrap_dim(dim.back(), self.dim());
-        result = result.narrow(last, 0, self.size(last) / 2 + 1);
-    }
-    if (!at::hasMKL() || dim.empty()) return unview(result.contiguous());
+    if (dim.empty()) return unview(c2c(x, dim, normalization, true).contiguous());
     std::vector<int64_t> dims = wrap_fft_dims(dim, self.dim());
+    int64_t last = dims.back();
+    int64_t n = self.size(last);
+
+    // the real dim first, as the CPU's r2c does: a real row's DC bin, and its Nyquist bin when n is even, are real,
+    // and their imaginary parts get exactly +0 like the CPU's in place of rounding residue. angle() of such a bin is
+    // then 0 or pi, where a residue of either sign made it jump between pi and -pi (Kokoro's vocoder reads it)
+    at::Tensor result = c2c(x.to(fft_dtype(x)), {last}, static_cast<int64_t>(FftNorm::NONE), true);
+    if (result.numel() > 0) {
+        at::Tensor imag = at::view_as_real(result).select(-1, 1);
+        imag.select(last, 0).zero_();
+        if (n % 2 == 0) imag.select(last, n / 2).zero_();
+    }
+    int64_t elements = n;
+    for (size_t i = 0; i + 1 < dims.size(); i++) elements *= self.size(dims[i]);
+    if (dims.size() > 1) result = c2c(result, at::IntArrayRef(dims).slice(0, dims.size() - 1), static_cast<int64_t>(FftNorm::NONE), true);
+    result = apply_scale(result, norm_scale(normalization, elements)).to(x.scalar_type());
+    if (onesided) result = result.narrow(last, 0, n / 2 + 1);
+    if (!at::hasMKL()) return unview(result.contiguous());
     return with_strides(result, exec_fft_strides(self.strides(), result.sizes(), sort_fft_dims(self.strides(), dims, true)));
 }
 
