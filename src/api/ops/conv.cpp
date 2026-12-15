@@ -706,6 +706,7 @@ struct WinogradTiles {
     int32_t pad_w;
     uint32_t out_height = 0;
     uint32_t out_width = 0;
+    uint32_t tile_base = 0;  // a chunk's first tile; `tiles` then counts the chunk's tiles
 };
 
 void push_winograd_constants(
@@ -732,7 +733,8 @@ void push_winograd_constants(
        .push(t.pad_h)
        .push(t.pad_w)
        .push(t.out_height)
-       .push(t.out_width);
+       .push(t.out_width)
+       .push(t.tile_base);
 }
 
 void dispatch_winograd_shader(
@@ -972,6 +974,24 @@ bool winograd_workspace_fits(const at::Tensor& src, int64_t channels_in, int64_t
     return fits(channels_out, channels_in) && fits(channels_in, tiles) && fits(channels_out, tiles);
 }
 
+// When U, V and M for the whole batch don't fit that budget, the tiles run in chunks (input transform, batched
+// matmul and output transform per chunk), each within the same budget. On an RX 6900 XT chunks of 64 MiB of V and M
+// ran fastest (16-512 MiB swept), perhaps because they stay in its 128 MB Infinity Cache; below ~2048 tiles a
+// chunk's batched matmul gets too narrow
+constexpr uint64_t WINOGRAD_CHUNK_BYTES = uint64_t(64) << 20;
+constexpr int64_t WINOGRAD_MIN_CHUNK_TILES = 2048;
+
+// tiles per pass: all of them when the whole batch fits, else a chunk of about WINOGRAD_CHUNK_BYTES of V and M;
+// 0 when not even a chunk fits, and the convolution takes the implicit path
+int64_t winograd_chunk_tiles(const at::Tensor& src, int64_t channels_in, int64_t channels_out, int64_t tiles)
+{
+    if (winograd_workspace_fits(src, channels_in, channels_out, tiles)) return tiles;
+    uint64_t per_tile = 16 * static_cast<uint64_t>(channels_in + channels_out) * c10::elementSize(src.scalar_type());
+    int64_t chunk = static_cast<int64_t>(WINOGRAD_CHUNK_BYTES / per_tile) / 256 * 256;
+    chunk = std::min(tiles, std::max(WINOGRAD_MIN_CHUNK_TILES, chunk));
+    return winograd_workspace_fits(src, channels_in, channels_out, chunk) ? chunk : 0;
+}
+
 // with flip, the input gradient: `src` is the output gradient
 at::Tensor winograd_conv(const ConvProblem& p, const at::Tensor& src, const at::Tensor& weight, const at::Tensor& bias, bool flip)
 {
@@ -995,14 +1015,25 @@ at::Tensor winograd_conv(const ConvProblem& p, const at::Tensor& src, const at::
 
     bool fused = std::max(channels_in, channels_out) <= 32 && get_device_context(src)->support_coopmat;
     if (fused && dispatch_winograd_coop_shader(src, weight, bias, y, flip, uint32_t(channels_out), uint32_t(channels_in), input)) return y;
-    if (!winograd_workspace_fits(src, channels_in, channels_out, tiles)) return at::Tensor();
+    int64_t chunk = winograd_chunk_tiles(src, channels_in, channels_out, tiles);
+    if (chunk == 0) return at::Tensor();
 
     at::Tensor U = at::empty({16, channels_out, channels_in}, options);
-    at::Tensor V = at::empty({16, channels_in, tiles}, options);
     dispatch_winograd_shader(WinogradMode::FILTER, weight, U, at::Tensor(), flip, uint32_t(channels_out), uint32_t(channels_in), input);
-    dispatch_winograd_shader(WinogradMode::INPUT, src, V, at::Tensor(), false, uint32_t(channels_in), 0, input);
-    at::Tensor M = at::bmm(U, V);
-    dispatch_winograd_shader(WinogradMode::OUTPUT, M, y, bias, false, uint32_t(channels_out), 0, output);
+
+    // V and M per chunk of tiles; the output transform writes each chunk's tiles straight into y
+    at::Tensor V_buffer = at::empty({16 * channels_in * chunk}, options);
+    for (int64_t first = 0; first < tiles; first += chunk) {
+        int64_t count = std::min(chunk, tiles - first);
+        WinogradTiles input_chunk = input;
+        WinogradTiles output_chunk = output;
+        input_chunk.tiles = output_chunk.tiles = static_cast<uint32_t>(count);
+        input_chunk.tile_base = output_chunk.tile_base = static_cast<uint32_t>(first);
+        at::Tensor V = V_buffer.narrow(0, 0, 16 * channels_in * count).view({16, channels_in, count});
+        dispatch_winograd_shader(WinogradMode::INPUT, src, V, at::Tensor(), false, uint32_t(channels_in), 0, input_chunk);
+        at::Tensor M = at::bmm(U, V);
+        dispatch_winograd_shader(WinogradMode::OUTPUT, M, y, bias, false, uint32_t(channels_out), 0, output_chunk);
+    }
     return y;
 }
 
@@ -1012,6 +1043,9 @@ at::Tensor winograd_grad_weight(const ConvProblem& p, const at::Tensor& x, const
     int64_t tiles_h = ceil_div(p.out[0], 2);
     int64_t tiles_w = ceil_div(p.out[1], 2);
     int64_t tiles = p.n * tiles_h * tiles_w;
+    // Not chunked: the batched matmul here reduces over every tile into a small dU, which it can't spread over the
+    // GPU. Summing dU over chunks ran 4x slower than the implicit-GEMM gradient's split-K (RX 6900 XT, 64 channels,
+    // 4 x 640 x 959: 156 vs 36 ms)
     if (!winograd_workspace_fits(x, p.cx, p.cy, tiles)) return at::Tensor();
 
     at::TensorOptions options = x.options();
