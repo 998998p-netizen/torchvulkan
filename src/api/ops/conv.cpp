@@ -986,8 +986,11 @@ constexpr int64_t WINOGRAD_MIN_CHUNK_TILES = 2048;
 int64_t winograd_chunk_tiles(const at::Tensor& src, int64_t channels_in, int64_t channels_out, int64_t tiles)
 {
     if (winograd_workspace_fits(src, channels_in, channels_out, tiles)) return tiles;
+    uint64_t chunk_bytes = WINOGRAD_CHUNK_BYTES;
+    // MEASUREMENT ONLY, not for merging: chunk-size sweeps on other GPUs
+    if (const char* mb = std::getenv("TORCHVULKAN_WINOGRAD_CHUNK_MB")) chunk_bytes = std::strtoull(mb, nullptr, 10) << 20;
     uint64_t per_tile = 16 * static_cast<uint64_t>(channels_in + channels_out) * c10::elementSize(src.scalar_type());
-    int64_t chunk = static_cast<int64_t>(WINOGRAD_CHUNK_BYTES / per_tile) / 256 * 256;
+    int64_t chunk = static_cast<int64_t>(chunk_bytes / per_tile) / 256 * 256;
     chunk = std::min(tiles, std::max(WINOGRAD_MIN_CHUNK_TILES, chunk));
     return winograd_workspace_fits(src, channels_in, channels_out, chunk) ? chunk : 0;
 }
