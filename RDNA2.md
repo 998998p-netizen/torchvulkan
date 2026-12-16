@@ -236,6 +236,43 @@ Setup, in the sd-scripts folder, with Python 3.12:
 
 Only Anima LoRA training was tested.
 
+## YOLO training (Ultralytics)
+
+[Ultralytics YOLO](https://github.com/ultralytics/ultralytics) fine-tunes on this branch with two workarounds, to the same accuracy as ROCm. YOLO11n on coco128 (Ultralytics' tutorial setup, where the train and validation images are the same), 640 px, batch 16, 30 epochs, seed 0, deterministic, Ultralytics 8.4.235:
+
+| | final mAP50-95 | best mAP50-95 | epoch time (median) |
+| --- | --- | --- | --- |
+| this branch, fp32 | 0.637 | 0.643 | **4.00 s** |
+| ROCm 7.14 (torch 2.15.0), fp32 | 0.641 | 0.643 | 4.56 s |
+| this branch, AMP with `fix_amp_scaler` | 0.632 | 0.638 | 3.68 s |
+| ROCm, AMP | 0.637 | 0.642 | **2.78 s** |
+
+The pretrained model scores the same on both before training (mAP50-95 0.506). In fp32 this branch is 1.14× ROCm's speed; with AMP it's 0.76×, which is still to be looked into.
+
+```python
+import torchvulkan          # registers the "vulkan" device
+import ultralytics_vulkan   # rdna2/ultralytics/ultralytics_vulkan.py, copied next to your script
+from ultralytics import YOLO
+
+ultralytics_vulkan.patch()                 # before building the model
+model = YOLO("yolo11n.pt")
+ultralytics_vulkan.fix_amp_scaler(model)   # for amp=True, Ultralytics' default
+model.train(data="coco128.yaml", device="vulkan", epochs=30)
+```
+
+[`rdna2/ultralytics/ultralytics_vulkan.py`](rdna2/ultralytics/ultralytics_vulkan.py) fixes two things:
+
+- **The device string.** Ultralytics reserves `"vulkan"` for NCNN's Vulkan compute, and its trainer turns any device, `torch.device("vulkan")` included, back into that string, so training stops with `AttributeError: 'str' object has no attribute 'type'`. `patch()` makes Ultralytics' `select_device` return a `torch.device` for `"vulkan"`. Predict works without it if you pass `torch.device("vulkan")`. While patched, an exported NCNN model given `device="vulkan"` runs on the CPU.
+- **The AMP loss scaler.** The trainer builds `torch.amp.GradScaler("cuda")` for every device but XPU. On torchvulkan's CPU-only PyTorch that scaler switches itself off ("CUDA is not available"), so `amp=True` trains in float16 with no loss scaling. That changed nothing over the 30 epochs above (0.635 without the fix), but float16 gradients can underflow without it. `fix_amp_scaler(model)` swaps in a scaler for the trainer's device.
+
+Both are Ultralytics behaviours, not torchvulkan bugs, and any out-of-tree PyTorch device runs into them. They were reported as [ultralytics#27770](https://github.com/ultralytics/ultralytics/issues/27770), which Ultralytics closed as not planned:
+
+> Closing since we don't support `torchvulkan` and it's not a bug for training to not work with a device that's not supported.
+>
+> — [Y-T-G](https://github.com/Y-T-G), Ultralytics collaborator, 2026-12-16
+
+So the workarounds stay here. Both rely on Ultralytics' trainer internals (`engine/trainer.py`, unchanged as of 8.4.240): check them again after an Ultralytics update.
+
 ## Other Vulkan options
 
 Measured on the same card, models, prompts, seeds and settings (warm runs, s/step):
@@ -266,6 +303,7 @@ stable-diffusion.cpp used the same fp16 dot2 path and turned flash attention on 
 - **[cunderw](https://github.com/cunderw)**, for [ComfyUI PR #17374](https://github.com/Comfy-Org/ComfyUI/pull/17374), which the YuE2 results use.
 - **xpnrt** (Reddit), for the Windows build steps and RX 6800 results.
 - **[kohya-ss](https://github.com/kohya-ss/sd-scripts)**, for sd-scripts, and **[SmilingWolf](https://huggingface.co/SmilingWolf)**, for the WD14 tagger used to check the trained LoRAs.
+- **[Ultralytics](https://github.com/ultralytics/ultralytics)**, for YOLO and its trainer.
 - **Google** (FILM, MediaPipe) and **Meta** (SAM 3), for the models in "Other ComfyUI tools".
 - **PoizoneHelp** (Reddit) and **[misakaai-dev](https://github.com/misakaai-dev)**, for questioning the ROCm baseline, which corrected the Wan result.
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** and its contributors. The device patch follows ComfyUI's existing XPU/NPU/MLU backends.
