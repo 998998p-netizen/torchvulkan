@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import json
 import os
 import re
 import subprocess
@@ -542,8 +543,52 @@ instantiate_device_type_tests(TestVulkanOps, globals(), only_for='privateuse1')
 
 def run_script(source, env=None):
     """runs `source` in a fresh interpreter, outside this process's Vulkan state"""
-    return subprocess.run([sys.executable, "-c", textwrap.dedent(source)], capture_output=True, text=True,
+    # -P: run from the checkout, `-c` would import its uncompiled torchvulkan/ instead of the installed package
+    return subprocess.run([sys.executable, "-P", "-c", textwrap.dedent(source)], capture_output=True, text=True,
                           env={**os.environ, **(env or {})}, timeout=300)
+
+
+class TestVulkanMemory(TestCase):
+    def test_empty_cache_returns_memory_beside_live_tensors(self):
+        # VMA returns a memory block to the driver only once everything in it is freed, so buffers freed between live
+        # ones must not share blocks with them: else empty_cache() returns nothing, and a large allocation runs out of
+        # memory with the budget free inside blocks. A fresh process starts with no blocks.
+        result = run_script("""
+            import json, torch, torchvulkan
+            MB = 2**20
+
+            def usage():
+                torchvulkan.synchronize()
+                return torchvulkan._C._memory_usage(0)
+
+            # a lone 256 MB buffer gets its own memory at any block size: if freeing it doesn't lower the heap usage
+            # the driver reports (lavapipe's never drops), the difference can't be seen
+            probe = torch.ones(64 * MB, device="vulkan")
+            high = usage()
+            del probe
+            torchvulkan.empty_cache()
+            reported = high - usage() >= 128 * MB
+
+            keep, drop = [], []
+            for _ in range(32):
+                keep.append(torch.ones(6 * MB // 4, device="vulkan"))
+                drop.append(torch.ones(6 * MB // 4, device="vulkan"))
+            high = usage()
+            del drop
+            torchvulkan.empty_cache()
+            returned = high - usage()
+            print(json.dumps({"reported": reported, "returned": returned, "kept": all(t[-1].item() == 1 for t in keep),
+                              "heap": torchvulkan.mem_get_info()[1]}))
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        r = json.loads(result.stdout.splitlines()[-1])
+        if not r["reported"]:
+            self.skipTest("the driver's heap usage doesn't drop when memory is freed")
+        if r["heap"] <= 2**30:
+            self.skipTest("VMA sizes blocks from the heap on heaps of 1 GB or less")
+        self.assertTrue(r["kept"])
+        dropped = 32 * 6 * 2**20
+        self.assertGreaterEqual(r["returned"], dropped * 3 // 4, f"{r['returned'] >> 20} of {dropped >> 20} MB came back")
 
 
 if __name__ == '__main__':
