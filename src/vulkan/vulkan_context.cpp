@@ -724,6 +724,18 @@ void VulkanContext::createDeviceAllocator()
         allocatorInfo.vulkanApiVersion = apiVersion;
         allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
         if (device->support_memory_budget) allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+        // VMA places each buffer under half a block inside a shared block, and a block goes back to the driver only once
+        // everything in it is freed. Tensors of every size come and go, so with the default 256 MB blocks freed space stays
+        // trapped beside live tensors: releasing cached buffers barely lowers usage, and a large allocation runs out of
+        // memory with gigabytes free inside blocks. With 8 MB blocks, each buffer over 4 MB gets its own memory, which
+        // releasing it returns. Where the driver allows few allocations (4096 under Windows' WDDM), blocks grow until VRAM
+        // full of buffers just over half a block, each in its own memory, stays within maxMemoryAllocationCount.
+        VkPhysicalDeviceMemoryProperties memProperties;
+        vkGetPhysicalDeviceMemoryProperties(device->physicalDevice, &memProperties);
+        VkDeviceSize vram = memProperties.memoryHeaps[device->vram_heap_index].size;
+        VkDeviceSize blockSize = 8ull << 20;
+        while (blockSize < (256ull << 20) && vram / (blockSize / 2) > device->properties.limits.maxMemoryAllocationCount) blockSize *= 2;
+        allocatorInfo.preferredLargeHeapBlockSize = blockSize;
 
         VmaVulkanFunctions vmaFunctions = {};
         vmaFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
