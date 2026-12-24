@@ -76,6 +76,7 @@ struct DeviceContext {
     std::vector<CoopMatShape> coopmat_shapes;
     bool support_bfloat16_coopmat = false;
     bool support_subgroup_control = false;
+    bool can_keep_subnormals = false; // float32's, when a shader asks
     bool support_subgroup_extended_types = false;
     bool support_subgroup_arithmetic = false;
     bool support_subgroup_shuffle_vote = false;

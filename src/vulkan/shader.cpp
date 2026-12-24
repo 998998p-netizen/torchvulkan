@@ -21,15 +21,38 @@ uint64_t keySlot(torchvulkan::Kernel kernel, c10::ScalarType dtype, torchvulkan:
     return slot * NUM_MODES + static_cast<uint64_t>(mode2);
 }
 
+// the shader with the DenormPreserve execution mode for float32: torch keeps subnormals, which RADV flushes unless asked.
+// Added here because a driver without support mustn't see it.
+std::vector<uint32_t> keepSubnormals(const torchvulkan::ShaderBinary& shader)
+{
+    constexpr uint32_t HEADER_WORDS = 5, OP_ENTRY_POINT = 15, OP_EXECUTION_MODE = 16, OP_CAPABILITY = 17;
+    constexpr uint32_t CAPABILITY_DENORM_PRESERVE = 4464, MODE_DENORM_PRESERVE = 4459;
+    std::vector<uint32_t> code(shader.code, shader.code + shader.size / sizeof(uint32_t));
+    for (size_t i = HEADER_WORDS; i < code.size(); i += code[i] >> 16) {
+        TORCH_CHECK(code[i] >> 16 != 0, "torchvulkan [ERROR]: ", shader.name, " isn't valid SPIR-V.");
+        if ((code[i] & 0xFFFF) != OP_ENTRY_POINT) continue;
+        uint32_t entry = code[i + 2];
+        code.insert(code.begin() + i + (code[i] >> 16), {4u << 16 | OP_EXECUTION_MODE, entry, MODE_DENORM_PRESERVE, 32});
+        code.insert(code.begin() + HEADER_WORDS, {2u << 16 | OP_CAPABILITY, CAPABILITY_DENORM_PRESERVE});
+        return code;
+    }
+    TORCH_CHECK(false, "torchvulkan [ERROR]: ", shader.name, " has no entry point.");
+}
+
 } // namespace
 
 VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
     : device(device), dispatcher(device)
 {
+    // bfloat16 computes in float32; float16 does too, but its subnormals are normal float32 numbers
+    auto subnormalInFloat32 = [](c10::ScalarType dtype) { return dtype == c10::ScalarType::Float || dtype == c10::ScalarType::BFloat16; };
+
+    keepsSubnormals.assign(torchvulkan::NUM_SHADER_BINARIES, false);
     binaryIndex.reserve(torchvulkan::NUM_SHADER_INDEX);
     for (size_t i = 0; i < torchvulkan::NUM_SHADER_INDEX; i++) {
         const torchvulkan::ShaderIndexEntry& entry = torchvulkan::SHADER_INDEX[i];
         binaryIndex[keySlot(entry.kernel, entry.dtype, entry.mode, entry.dtype2, entry.mode2)] = entry.binary;
+        if (device->can_keep_subnormals && (subnormalInFloat32(entry.dtype) || subnormalInFloat32(entry.dtype2))) keepsSubnormals[entry.binary] = true;
     }
 
     shaderCache.resize(torchvulkan::NUM_SHADER_BINARIES);
@@ -434,8 +457,9 @@ VkShaderModule VulkanShaderManager::allocateShaderModule(uint32_t binary)
 
     VkShaderModuleCreateInfo shaderInfo{};
     shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    shaderInfo.codeSize = shader.size;
-    shaderInfo.pCode = shader.code;
+    std::vector<uint32_t> kept = keepsSubnormals[binary] ? keepSubnormals(shader) : std::vector<uint32_t>();
+    shaderInfo.codeSize = kept.empty() ? shader.size : kept.size() * sizeof(uint32_t);
+    shaderInfo.pCode = kept.empty() ? shader.code : kept.data();
 
     VkShaderModule shaderModule = VK_NULL_HANDLE;
     VkResult result = device->device_table.vkCreateShaderModule(device->device, &shaderInfo, nullptr, &shaderModule);

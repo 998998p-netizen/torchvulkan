@@ -639,5 +639,20 @@ def test_sort_orders_subnormals():
             torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0, equal_nan=True)
 
 
+def test_subnormals_are_kept():
+    """RADV flushes float32's subnormals to zero unless a shader asks to keep them, and bfloat16 computes in float32.
+    Only RADV is checked: not every driver can keep them (CI's lavapipe can't)"""
+    if "RADV" not in torchvk.get_device_name():
+        pytest.skip("checked on RADV only")
+    generator = torch.Generator().manual_seed(0)
+    ops = (torch.neg, torch.abs, torch.sign, torch.relu, lambda x: x + x, lambda x: x * 2, lambda x: x != 0, lambda x: x < x.flip(0),
+           lambda x: x == x.flip(0), lambda x: torch.maximum(x, x.flip(0)), lambda x: x.amax(0), lambda x: x.argmax(), lambda x: x.cummax(0).indices)
+    for dtype, bits in ((torch.float32, torch.int32), (torch.bfloat16, torch.int16)):
+        x = torch.randint(1, 60, (300,), dtype=bits, generator=generator).view(dtype)
+        x = torch.where(torch.rand(x.shape, generator=generator) < 0.5, -x, x)
+        for i, op in enumerate(ops):
+            assert torch.equal(op(x.to("vulkan")).cpu(), op(x)), f"{dtype} op {i}"
+
+
 if __name__ == '__main__':
     run_tests()

@@ -145,6 +145,7 @@ private:
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> shaderCache;
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> dispatchBaseCache;
     std::vector<VkShaderModule> shaderModuleCache;
+    std::vector<bool> keepsSubnormals; // which binaries work on float32 or bfloat16 values
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 
     ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase = false);

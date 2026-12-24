@@ -420,6 +420,7 @@ void VulkanContext::createDeviceContexts()
         context->properties = props2.properties;
         context->driver_id = props12.driverID;
         context->driver_info = props12.driverInfo;
+        context->can_keep_subnormals = props12.shaderDenormPreserveFloat32 && props12.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
         if (llpcSetTooLate && props12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && context->driver_info.find("(LLPC)") == std::string::npos) {
             TORCH_WARN("torchvulkan [WARNING]: '", props.deviceName, "' compiles shaders with AMD's default compiler, not LLPC: the Vulkan driver was loaded before torchvulkan set AMD_ENABLE_LLPC=1. "
                        "That compiler sometimes miscompiles some kernels; import torchvulkan first, or set AMD_ENABLE_LLPC=1 before starting Python.");
