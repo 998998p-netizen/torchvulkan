@@ -57,6 +57,19 @@ def test_channels_last_stays_channels_last(dtype):
     torch.testing.assert_close(got.cpu().double(), want, rtol=TOL[dtype], atol=TOL[dtype])
 
 
+def test_output_layout_matches_cpu():
+    # an attention block's output viewed as an image: laid out like channels_last, but with one sample its batch stride
+    # says contiguous. The CPU returns it contiguous, and so must this, or every later op runs in channels_last
+    g = torch.Generator().manual_seed(3)
+    tokens = torch.randn(1, 12 * 9, 32, generator=g)
+    x = tokens.transpose(1, 2).reshape(1, 32, 12, 9)
+    assert x.is_contiguous(memory_format=torch.channels_last) and x.stride(0) == 32
+    want = F.group_norm(x, 8)
+    got = F.group_norm(tokens.to(DEVICE).transpose(1, 2).reshape(1, 32, 12, 9), 8)
+    assert got.stride() == want.stride()
+    torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-4)
+
+
 def test_large_mean_does_not_cancel():
     # the variance comes from shifted sums: an offset of 1000 against a spread of 0.01 still gives the right rstd
     g = torch.Generator().manual_seed(2)

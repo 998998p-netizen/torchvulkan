@@ -321,8 +321,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::group
 
     at::ScalarType dtype = input.scalar_type();
     at::ScalarType compute = reduce_accumulate_dtype(dtype);
-    // a channels_last input is read and written in place of layout (a VAE's activations are), anything else contiguous
-    bool channels_last = input.dim() == 4 && !input.is_contiguous() && input.is_contiguous(at::MemoryFormat::ChannelsLast);
+    // a channels_last input is read and written in its own layout (a VAE's activations are), anything else contiguous. As on
+    // the CPU the strides decide: one sample viewed from tokens is laid out channels_last, but its batch stride says otherwise
+    bool channels_last = input.dim() == 4 && !input.is_contiguous() && input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+        input.suggest_memory_format() == at::MemoryFormat::ChannelsLast;
     NormArgs args;
     args.x = channels_last ? input : input.contiguous();
     args.weight = as_dtype(weight, dtype);
