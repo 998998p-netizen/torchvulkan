@@ -42,7 +42,9 @@ This branch, the guide, its ComfyUI nodes, PRs #116–#119, #134, #135, #139 and
 
 ## Results
 
-**These numbers were measured before the branch moved to upstream main 1745194 and PyTorch 2.16.** They haven't been rerun on it yet. On the new base, `tests/` on lavapipe (Mesa 26.3.3) with `TORCHVULKAN_STRICT=1`: 5924 passed, 95 skipped, none failed, and the same with every dtype emulated.
+**The ComfyUI numbers in this section were measured before the branch moved to upstream main 1745194 and PyTorch 2.16, and haven't been rerun on it.** Other models have been, against the branch as it was before the move (PyTorch 2.15), alternating the two builds on the RX 6900 XT with Mesa 26.3.3: SD1.5, SDXL in float16 (25 steps at 1024² in 14 s, decode 0.84 s), sentence-transformers, SAM2, Depth Anything, YOLO11 inference and TorchBench's Longformer, BigBird and Reformer training steps all run within about 3% of it, with the same accuracy. bge-m3 in float32 can come out 8% slower or not, depending on which kernel the tuner picks, on both builds.
+
+Tests on the new base, with `TORCHVULKAN_STRICT=1`: on lavapipe (Mesa 26.3.3) 5925 passed, 95 skipped and none failed, and the same with every dtype emulated. On the RX 6900 XT 5924 passed, 94 skipped and one failed, `grid_sampler_2d` in float64, which fails the same way on upstream main (that run came before the last change to group norm's output layout; the norm, convolution and upsampling tests were rerun after it and pass).
 
 RX 6900 XT (16 GB), Linux, Mesa 26.3.1 RADV. Same ComfyUI commit, workflows and seeds on every backend. Seconds per sampling step come from the difference between two step counts, using warm runs (the first run tunes kernels). ROCm is the official torch 2.15.0 wheel, built for ROCm 7.14 or 10.0, with `TORCH_DISABLE_NATIVE_JIT=1` (without it, torch 2.15's bmm doesn't compile for gfx1030), in ComfyUI's fastest attention mode for each model:
 
