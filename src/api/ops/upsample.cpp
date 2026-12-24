@@ -28,6 +28,8 @@
 #include <ATen/native/UpSample.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <vector>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
@@ -312,37 +314,73 @@ at::Tensor resample_backward(const at::Tensor& grad_output, const std::vector<in
     return current.to(grad_output.scalar_type());
 }
 
-at::Tensor upsample_nearest1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales)
+// Nearest resampling by whole-number factors (a VAE decoder's 2x): output element o reads input element o / f on
+// every axis, for NEAREST and NEAREST_EXACT alike. Split each output axis into (input, factor) and copy a broadcast
+// view of the input into it: one strided copy in the out tensor's own layout, instead of a float32 round trip and a
+// pass per axis. Returns false where that doesn't hold (then the separable path runs).
+bool nearest_by_factor(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, false);
+    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_NEAREST_COPY"); return v && std::string(v) == "0"; }();
+    int64_t dims = static_cast<int64_t>(output_size.size());
+    if (disabled || self.numel() == 0 || !out.is_non_overlapping_and_dense()) return false;
+    check_resample_dtype(self, ResampleMode::NEAREST, dims); // the same dtypes as the separable path
+
+    // out as [N, C, in0, f0, in1, f1, ...] and the input broadcast over the factor axes
+    std::vector<int64_t> split_sizes = {out.size(0), out.size(1)}, split_strides = {out.stride(0), out.stride(1)};
+    at::Tensor src = self;
+    for (int64_t a = 0; a < dims; a++) {
+        int64_t in = self.size(2 + a), stride = out.stride(2 + a);
+        if (output_size[a] % in != 0) return false;
+        int64_t factor = output_size[a] / in;
+        if (scales[a].has_value() && *scales[a] > 0 && *scales[a] != static_cast<double>(factor)) return false;
+        split_sizes.insert(split_sizes.end(), {in, factor});
+        split_strides.insert(split_strides.end(), {stride * factor, stride});
+        src = src.unsqueeze(3 + 2 * a);
+    }
+    out.as_strided(split_sizes, split_strides, out.storage_offset()).copy_(src.expand(split_sizes));
+    return true;
 }
 
-at::Tensor upsample_nearest_exact1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales)
+at::Tensor& resample_nearest(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, ResampleMode mode, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, false);
+    if (nearest_by_factor(self, output_size, scales, out)) return out;
+    return out.copy_(resample_forward(self, output_size, scales, mode, false));
 }
 
-at::Tensor upsample_nearest2d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w)
+at::Tensor& upsample_nearest1d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST, false);
+    return resample_nearest(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, out);
 }
 
-at::Tensor upsample_nearest_exact2d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w)
+at::Tensor& upsample_nearest_exact1d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
+    return resample_nearest(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, out);
 }
 
-at::Tensor upsample_nearest3d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
+at::Tensor& upsample_nearest2d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false);
+    return resample_nearest(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST, out);
 }
 
-at::Tensor upsample_nearest_exact3d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
+at::Tensor& upsample_nearest_exact2d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
 {
-    return resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
+    return resample_nearest(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, out);
+}
+
+at::Tensor& upsample_nearest3d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
+{
+    return resample_nearest(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, out);
+}
+
+at::Tensor& upsample_nearest_exact3d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
+{
+    return resample_nearest(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, out);
 }
 
 at::Tensor upsample_linear1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales)
