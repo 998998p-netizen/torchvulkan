@@ -591,5 +591,25 @@ class TestVulkanMemory(TestCase):
         self.assertGreaterEqual(r["returned"], dropped * 3 // 4, f"{r['returned'] >> 20} of {dropped >> 20} MB came back")
 
 
+@pytest.mark.parametrize("layout", ["batch, length, heads", "length, batch * heads"])
+def test_compiled_attention(layout):
+    """torch.compile's graph views attention's output and gradients as laid out like its inputs"""
+    def loss(x):
+        if layout == "batch, length, heads":
+            q = x.view(2, 8, 4, 16).transpose(1, 2)
+        else:  # nn.MultiheadAttention
+            q = x.view(8, 8, 16).transpose(0, 1).view(2, 4, 8, 16)
+        out = torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True)
+        out = out.transpose(1, 2).reshape(2, 8, 64) if layout == "batch, length, heads" else out.permute(2, 0, 1, 3).reshape(8, 128)
+        return (out * out.detach().roll(1, 0)).sum()
+
+    x = torch.randn(2, 8, 64, generator=torch.Generator().manual_seed(0))
+    expected = torch.func.grad(loss)(x)
+    for f in (loss, torch.compile(loss, backend="aot_eager")):
+        y = x.to("vulkan").requires_grad_()
+        f(y).backward()
+        torch.testing.assert_close(y.grad.cpu(), expected, atol=1e-4, rtol=1e-3)
+
+
 if __name__ == '__main__':
     run_tests()
