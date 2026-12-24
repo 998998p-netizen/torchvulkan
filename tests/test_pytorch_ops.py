@@ -592,5 +592,20 @@ def test_empty_cache_beside_other_threads():
     assert "wrong results: 0" in result.stdout, result.stdout
 
 
+def test_cummax_cummin_index_moves_to_each_later_nan():
+    """the later element wins on NaN, as it does on a tie; OpInfo's samples have no NaN. The rows span several scan chunks"""
+    generator = torch.Generator().manual_seed(0)
+    for dtype in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+        x = torch.randn(5, 700, generator=generator).to(dtype)
+        x[torch.rand(x.shape, generator=generator) < 0.02] = float("nan")
+        x[0] = float("nan")
+        x[1, :300] = 1.0
+        for op in (torch.cummax, torch.cummin):
+            for dim in (0, 1):
+                expected, actual = op(x, dim), op(x.to("vulkan"), dim)
+                torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0, equal_nan=True)
+                assert torch.equal(actual.indices.cpu(), expected.indices), f"{op.__name__} {dtype} dim {dim}"
+
+
 if __name__ == '__main__':
     run_tests()
