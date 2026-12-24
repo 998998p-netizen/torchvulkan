@@ -625,5 +625,19 @@ def test_leaky_relu_matches_the_cpu_bit_for_bit():
                 assert torch.equal(actual.cpu().signbit()[numbers], want.signbit()[numbers]), f"{dtype} slope {slope}"
 
 
+def test_sort_orders_subnormals():
+    """a GPU that flushes subnormals compares them as equal to zero, which left them in their original order"""
+    generator = torch.Generator().manual_seed(0)
+    for dtype, bits in ((torch.float64, torch.int64), (torch.float32, torch.int32), (torch.float16, torch.int16), (torch.bfloat16, torch.int16)):
+        x = torch.randint(1, 100, (4, 300), dtype=bits, generator=generator).view(dtype)
+        x = torch.where(torch.rand(x.shape, generator=generator) < 0.5, -x, x)
+        x[:, :6] = torch.tensor([0.0, -0.0, 1.0, -1.0, float("inf"), float("nan")])
+        for descending in (False, True):
+            expected = x.sort(dim=1, stable=True, descending=descending)
+            actual = x.to("vulkan").sort(dim=1, stable=True, descending=descending)
+            assert torch.equal(actual.indices.cpu(), expected.indices), f"{dtype} descending={descending}"
+            torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0, equal_nan=True)
+
+
 if __name__ == '__main__':
     run_tests()

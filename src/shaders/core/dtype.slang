@@ -83,6 +83,7 @@ public interface IDtypeOps
     static bool ext_ge(This a, This b);
     static bool ext_nonzero(This a);
     static bool ext_isnan(This a);
+    static bool ext_sorts_before(This a, This b);
     static This ext_atan2(This a, This b);
     static This ext_exp(This a);
     static This ext_log(This a);
@@ -131,6 +132,10 @@ public interface IDtypeOps
     static This ext_gelu_backward(This grad, This self);
     static This ext_gelu_tanh_backward(This grad, This self);
 }
+
+// a float's bits as an integer in the float's order, -0 equal to +0
+int orderedBits(int bits) { return bits < 0 ? int(0x80000000u) - bits : bits; }
+int64_t orderedBits(int64_t bits) { return bits < 0 ? int64_t(0x8000000000000000ull) - bits : bits; }
 
 public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 {
@@ -260,6 +265,12 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
         return (bit_cast<uint>(a) & 0x7FFFFFFFu) != 0;
     }
     public static bool ext_isnan(T a) { return isnan(a); }
+    // a < b where neither is NaN, by the bits as in ext_nonzero
+    public static bool ext_sorts_before(T a, T b)
+    {
+        if (sizeof(T) == 8) return orderedBits(bit_cast<int64_t>(a)) < orderedBits(bit_cast<int64_t>(b));
+        return orderedBits(bit_cast<int>(a)) < orderedBits(bit_cast<int>(b));
+    }
 
     public static T ext_atan2(T a, T b)
     {
@@ -715,6 +726,7 @@ public extension<T : __BuiltinIntegerType> T : IDtypeOps
     public static bool ext_ge(T a, T b) { return a >= b; }
     public static bool ext_nonzero(T a) { return a != T(0); }
     public static bool ext_isnan(T a) { return false; }  // integers have no NaN
+    public static bool ext_sorts_before(T a, T b) { return a < b; }
 
     // float-only ops, computed in float32 (the host never sends integers here)
 

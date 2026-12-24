@@ -35,16 +35,8 @@ bool sortsBefore<T : ITorchVulkan>(T x, int64_t px, T y, int64_t py, uint n)
         return DESCENDING == 1 ? nan_x : nan_y;
     }
 
-    if (DESCENDING == 1)
-    {
-        if (T.ext_gt(x, y)) return true;
-        if (T.ext_gt(y, x)) return false;
-    }
-    else
-    {
-        if (T.ext_lt(x, y)) return true;
-        if (T.ext_lt(y, x)) return false;
-    }
+    if (T.ext_sorts_before(x, y)) return DESCENDING == 0;
+    if (T.ext_sorts_before(y, x)) return DESCENDING == 1;
     return px < py;
 }
 
