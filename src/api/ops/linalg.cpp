@@ -706,6 +706,7 @@ at::Tensor solve_triangular(const at::Tensor& A, const at::Tensor& B, bool upper
 
 at::Tensor linalg_solve_triangular_vulkan(const at::Tensor& A, const at::Tensor& B, bool upper, bool left, bool unitriangular)
 {
+    check_same_device(A, B);
     TORCH_CHECK(A.dim() >= 2 && B.dim() >= 2, "linalg.solve_triangular: The input tensors must have at least 2 dimensions.");
     // the result takes A's dtype, as on the CPU and in the meta function
     return column_major(solve_triangular(A, B.to(A.scalar_type()), upper, left, unitriangular));
@@ -828,6 +829,7 @@ at::Tensor orgqr_impl(const at::Tensor& input, const at::Tensor& tau)
 
 at::Tensor linalg_householder_product_vulkan(const at::Tensor& input, const at::Tensor& tau)
 {
+    check_same_device(input, tau);
     TORCH_CHECK(input.dim() >= 2, "torch.linalg.householder_product: input must have at least 2 dimensions.");
     // column-major matrices, as LAPACK's result (and the meta function's)
     return orgqr_impl(input, tau).mT().contiguous().mT();
@@ -840,6 +842,7 @@ at::Tensor& linalg_householder_product_out_vulkan(const at::Tensor& input, const
 
 at::Tensor ormqr_vulkan(const at::Tensor& input, const at::Tensor& tau, const at::Tensor& other, bool left, bool transpose)
 {
+    check_same_device(input, tau, other);
     TORCH_CHECK(input.dim() >= 2, "torch.ormqr: input must have at least 2 dimensions.");
     TORCH_CHECK(other.dim() >= 2, "torch.ormqr: other must have at least 2 dimensions.");
     // torch's checks, in its order
@@ -1080,6 +1083,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> linalg_lstsq_out_
     at::Tensor& rank,
     at::Tensor& singular_values)
 {
+    check_same_device(self, b);
     TORCH_CHECK(self.dim() >= 2, "torch.linalg.lstsq: input must have at least 2 dimensions.");
     TORCH_CHECK(b.dim() >= 1, "torch.linalg.lstsq: other must have at least 1 dimension.");
     int64_t dim_diff = self.dim() - b.dim();
