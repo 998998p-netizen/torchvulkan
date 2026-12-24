@@ -18,6 +18,16 @@
 
 namespace torchvulkan {
 
+// the dtype the fused kernels run a query's attention in: its own, or float32 for a 16-bit float the device only
+// emulates, which has no variant of its own (bfloat16 on GPUs without shaderBFloat16Type). Undefined: none
+at::ScalarType fused_attention_dtype(const DeviceContext* device, at::ScalarType dtype)
+{
+    if (can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD, dtype)) return dtype;
+    bool half = dtype == at::kHalf || dtype == at::kBFloat16;
+    return half && can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD, at::kFloat) ? at::kFloat : at::ScalarType::Undefined;
+}
+
+// q, k, v and bias come out in fused_attention_dtype: callers cast the results back to the query's dtype
 Attention prepare_attention(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -50,6 +60,13 @@ Attention prepare_attention(
     a.causal = causal;
     a.scale = scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(a.D));
     a.dtype = q.scalar_type();
+    at::ScalarType fused = fused_attention_dtype(get_device_context(q), a.dtype);
+    if (fused != a.dtype && fused != at::ScalarType::Undefined) {
+        a.q = q.to(fused);
+        a.k = k.to(fused);
+        a.v = v.to(fused);
+        a.dtype = fused;
+    }
     a.accumulate = reduce_accumulate_dtype(a.dtype);
     if (bias.defined()) a.bias = bias.scalar_type() == a.dtype ? bias : bias.to(a.dtype);
     return a;
@@ -781,7 +798,7 @@ int64_t fused_sdp_choice_vulkan(
     if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4) return math;
     at::ScalarType dtype = query.scalar_type();
     if (!is_dtype_float(dtype) || key.scalar_type() != dtype || value.scalar_type() != dtype) return math;
-    if (!can_dispatch(get_device_context(query), torchvulkan::Kernel::ATTENTION_SIMD, dtype)) return math;
+    if (fused_attention_dtype(get_device_context(query), dtype) == at::ScalarType::Undefined) return math;
     if (attn_mask.has_value() && attn_mask->defined() && attn_mask->scalar_type() != at::kBool && attn_mask->scalar_type() != dtype) return math;
 
     int64_t heads = query.size(1);
@@ -813,6 +830,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, c10::SymInt, c10::Sym
     } else {
         std::tie(out, lse) = chunked_forward(a, attention_output(a));
     }
+    out = out.to(query.scalar_type());
 
     at::Tensor philox = at::empty({}, at::TensorOptions().dtype(at::kLong));
     return {out, lse, at::Tensor(), at::Tensor(), c10::SymInt(a.L), c10::SymInt(a.S), philox, philox.clone(), at::empty({0}, query.options())};
@@ -843,14 +861,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sdpa_backward_vulkan(
     mask[3] = mask[3] && attn_bias.defined();
     if (std::none_of(mask.begin(), mask.end(), [](bool want) { return want; })) return {};
 
-    if (!mask[3]) {
-        std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused = fused_backward(a, grad_out, out, logsumexp, mask[0], mask[1] || mask[2]);
-        if (fused) {
-            auto& [grad_q, grad_k, grad_v] = *fused;
-            return {grad_q, mask[1] ? grad_k : at::Tensor(), mask[2] ? grad_v : at::Tensor(), at::Tensor()};
-        }
-    }
-    return chunked_backward(a, grad_out, out, logsumexp, mask);
+    at::Tensor grad_q, grad_k, grad_v, grad_bias;
+    std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused;
+    if (!mask[3]) fused = fused_backward(a, grad_out, out, logsumexp, mask[0], mask[1] || mask[2]);
+    if (fused) std::tie(grad_q, grad_k, grad_v) = *fused;
+    else std::tie(grad_q, grad_k, grad_v, grad_bias) = chunked_backward(a, grad_out, out, logsumexp, mask);
+
+    // the kernels compute k's and v's gradients together
+    auto finish = [](bool want, const at::Tensor& grad, const at::Tensor& input) { return want ? grad.to(input.scalar_type()) : at::Tensor(); };
+    return {finish(mask[0], grad_q, query), finish(mask[1], grad_k, key), finish(mask[2], grad_v, value), finish(mask[3], grad_bias, attn_bias)};
 }
 
 } // namespace
