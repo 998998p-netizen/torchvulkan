@@ -28,6 +28,8 @@
 #include <ATen/ops/frexp_native.h>
 #include <ATen/ops/gelu_backward_native.h>
 #include <ATen/ops/hypot_native.h>
+#include <ATen/ops/leaky_relu_backward_native.h>
+#include <ATen/ops/leaky_relu_native.h>
 #include <ATen/ops/lerp_native.h>
 #include <ATen/ops/logaddexp2_native.h>
 #include <ATen/ops/logaddexp_native.h>
@@ -78,6 +80,8 @@ enum class BinaryOp : uint32_t {
     ADD_CLAMP = 21,
     LERP = 22,
     ROUND_DECIMALS = 23,
+    LEAKY_RELU = 24,
+    LEAKY_RELU_BACKWARD = 25,
 };
 
 // OP in ternary.slang
@@ -368,6 +372,16 @@ void threshold_kernel(at::TensorIteratorBase& iter, const at::Scalar& threshold,
     binary_kernel(iter, BinaryOp::THRESHOLD, Dtypes::NO_BOOL, std::nullopt, {threshold, value}, at::native::threshold_stub, threshold, value);
 }
 
+void leaky_relu_kernel(at::TensorIteratorBase& iter, const at::Scalar& negative_slope)
+{
+    binary_kernel(iter, BinaryOp::LEAKY_RELU, Dtypes::FLOATING, at::Scalar(0), {negative_slope}, at::native::leaky_relu_stub, negative_slope);
+}
+
+void leaky_relu_backward_kernel(at::TensorIteratorBase& iter, const at::Scalar& negative_slope)
+{
+    binary_kernel(iter, BinaryOp::LEAKY_RELU_BACKWARD, Dtypes::FLOATING, std::nullopt, {negative_slope}, at::native::leaky_relu_backward_stub, negative_slope);
+}
+
 void gelu_backward_kernel(at::TensorIteratorBase& iter, at::native::GeluType approximate)
 {
     BinaryOp op = approximate == at::native::GeluType::Tanh ? BinaryOp::GELU_TANH_BACKWARD : BinaryOp::GELU_BACKWARD;
@@ -607,6 +621,8 @@ using XlogyOp = Structured<at::native::structured_xlogy_out>;
 using LogaddexpOp = Structured<at::native::structured_logaddexp_out>;
 using Logaddexp2Op = Structured<at::native::structured_logaddexp2_out>;
 using ThresholdBackwardOp = Structured<at::native::structured_threshold_backward_out>;
+using LeakyReluOp = Structured<at::native::structured_leaky_relu_out>;
+using LeakyReluBackwardOp = Structured<at::native::structured_leaky_relu_backward_out>;
 using GeluBackwardOp = Structured<GeluBackwardOut>;
 using ClampOp = Structured<at::native::structured_clamp_out>;
 using ClampTensorOp = Structured<at::native::structured_clamp_Tensor_out>;
@@ -646,6 +662,8 @@ REGISTER_PRIVATEUSE1_DISPATCH(xlogy_stub, &::xlogy_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(logaddexp_stub, &::logaddexp_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(logaddexp2_stub, &::logaddexp2_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(threshold_stub, &::threshold_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(leaky_relu_stub, &::leaky_relu_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(leaky_relu_backward_stub, &::leaky_relu_backward_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(GeluBackwardKernel, &::gelu_backward_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(clamp_scalar_stub, &::clamp_scalar_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(clamp_min_scalar_stub, &::clamp_min_scalar_kernel)
@@ -726,6 +744,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("logaddexp2.out", &Logaddexp2Op::out);
     m.impl("threshold_backward", &ThresholdBackwardOp::functional);
     m.impl("threshold_backward.grad_input", &ThresholdBackwardOp::out);
+    m.impl("leaky_relu", &LeakyReluOp::functional);
+    m.impl("leaky_relu.out", &LeakyReluOp::out);
+    m.impl("leaky_relu_", &LeakyReluOp::inplace);
+    m.impl("leaky_relu_backward", &LeakyReluBackwardOp::functional);
+    m.impl("leaky_relu_backward.grad_input", &LeakyReluBackwardOp::out);
     m.impl("gelu_backward", &GeluBackwardOp::functional);
     m.impl("gelu_backward.grad_input", &GeluBackwardOp::out);
     m.impl("_add_relu.Tensor", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&, const at::Scalar&)>(&at::native::add_relu));

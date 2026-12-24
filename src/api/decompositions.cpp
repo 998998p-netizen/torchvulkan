@@ -24,8 +24,6 @@
 #include <ATen/ops/elu_meta.h>
 #include <ATen/ops/hardshrink_backward_meta.h>
 #include <ATen/ops/hardsigmoid_meta.h>
-#include <ATen/ops/leaky_relu_meta.h>
-#include <ATen/ops/leaky_relu_backward_meta.h>
 #include <ATen/ops/mish_meta.h>
 #include <ATen/ops/softplus_meta.h>
 #include <ATen/ops/softshrink_backward_meta.h>
@@ -463,13 +461,6 @@ at::Tensor hardsigmoid_vulkan(const at::Tensor& self)
 at::Tensor hardswish_vulkan(const at::Tensor& self)
 {
     return at::mul(self, at::div(at::clamp(at::add(self, 3), 0, 6), 6));
-}
-
-at::Tensor leaky_relu_vulkan(const at::Tensor& self, const at::Scalar& negative_slope)
-{
-    at::Tensor pos = at::clamp_min(self, 0);
-    at::Tensor neg = at::clamp_max(self, 0);
-    return at::add(pos, at::mul(neg, negative_slope));
 }
 
 at::Tensor elu_vulkan(const at::Tensor& self, const at::Scalar& alpha, const at::Scalar& scale, const at::Scalar& input_scale)
@@ -944,11 +935,6 @@ at::Tensor sigmoid_backward_vulkan(const at::Tensor& grad_output, const at::Tens
 at::Tensor tanh_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& output)
 {
     return at::mul(grad_output, at::rsub(at::mul(output, output), 1).conj().resolve_conj());
-}
-
-at::Tensor leaky_relu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& negative_slope, bool /* self_is_result */)
-{
-    return at::where(at::gt(self, 0), grad_output, at::mul(grad_output, negative_slope));
 }
 
 at::Tensor elu_backward_vulkan(const at::Tensor& grad_output, const at::Scalar& alpha, const at::Scalar& scale, const at::Scalar& input_scale, bool is_result,
@@ -1463,7 +1449,6 @@ using LogSoftmaxBackwardDataOp = StructuredKernel<&log_softmax_backward_vulkan, 
 using SoftmaxBackwardDataOp = StructuredKernel<&softmax_backward_vulkan, at::meta::structured__softmax_backward_data>;
 using EluOp = StructuredKernel<&elu_vulkan, at::meta::structured_elu>;
 using HardsigmoidOp = StructuredKernel<&hardsigmoid_vulkan, at::meta::structured_hardsigmoid>;
-using LeakyReluOp = StructuredKernel<&leaky_relu_vulkan, at::meta::structured_leaky_relu>;
 using MishOp = StructuredKernel<&mish_vulkan, at::meta::structured_mish>;
 using SoftplusOp = StructuredKernel<&softplus_vulkan, at::meta::structured_softplus>;
 
@@ -1480,7 +1465,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("hardtanh", &hardtanh_vulkan);
     m.impl("hardsigmoid", &HardsigmoidOp::functional);
     m.impl("hardswish", &hardswish_vulkan);
-    m.impl("leaky_relu", &LeakyReluOp::functional);
     m.impl("elu", &EluOp::functional);
     m.impl("softplus", &SoftplusOp::functional);
     m.impl("mish", &MishOp::functional);
@@ -1528,7 +1512,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("native_group_norm", &native_group_norm_vulkan);
     m.impl("sigmoid_backward.grad_input", &StructuredKernel<&sigmoid_backward_vulkan, at::meta::structured_sigmoid_backward>::out);
     m.impl("tanh_backward.grad_input", &StructuredKernel<&tanh_backward_vulkan, at::meta::structured_tanh_backward>::out);
-    m.impl("leaky_relu_backward.grad_input", &StructuredKernel<&leaky_relu_backward_vulkan, at::meta::structured_leaky_relu_backward>::out);
     m.impl("elu_backward.grad_input", &StructuredKernel<&elu_backward_vulkan, at::meta::structured_elu_backward>::out);
     m.impl("hardtanh_backward", &hardtanh_backward_vulkan);
     m.impl("hardtanh_backward.grad_input", &hardtanh_backward_out_vulkan);
@@ -1567,7 +1550,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("hardswish_", &hardswish_vulkan_);
     m.impl("hardtanh.out", &hardtanh_out_vulkan);
     m.impl("hardtanh_", &hardtanh_vulkan_);
-    m.impl("leaky_relu.out", &LeakyReluOp::out);
     m.impl("log_sigmoid_forward.output", &log_sigmoid_forward_out_vulkan);
     m.impl("logit.out", &logit_out_vulkan);
     m.impl("logit_", &logit_vulkan_);

@@ -607,5 +607,23 @@ def test_cummax_cummin_index_moves_to_each_later_nan():
                 assert torch.equal(actual.indices.cpu(), expected.indices), f"{op.__name__} {dtype} dim {dim}"
 
 
+def test_leaky_relu_matches_the_cpu_bit_for_bit():
+    """signs of zeros, NaN and infinities included; OpInfo compares with a tolerance, which takes -0.0 for 0.0"""
+    generator = torch.Generator().manual_seed(0)
+    backward = torch.ops.aten.leaky_relu_backward
+    for dtype in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+        x, grad = (torch.randn(5, 129, generator=generator).to(dtype) for _ in range(2))
+        x[:, :5] = torch.tensor([0.0, -0.0, float("nan"), float("inf"), float("-inf")])
+        for slope in (0.01, 0.0, -0.5):
+            in_place = x.to("vulkan")
+            torch.nn.functional.leaky_relu_(in_place, slope)
+            expected = torch.nn.functional.leaky_relu(x, slope)
+            for actual, want in ((torch.nn.functional.leaky_relu(x.to("vulkan"), slope), expected), (in_place, expected),
+                                 (backward(grad.to("vulkan"), x.to("vulkan"), slope, False), backward(grad, x, slope, False))):
+                torch.testing.assert_close(actual.cpu(), want, rtol=0, atol=0, equal_nan=True)
+                numbers = ~want.isnan()
+                assert torch.equal(actual.cpu().signbit()[numbers], want.signbit()[numbers]), f"{dtype} slope {slope}"
+
+
 if __name__ == '__main__':
     run_tests()

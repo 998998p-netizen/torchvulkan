@@ -218,6 +218,17 @@ public struct RoundDecimalsOp<T : ITorchVulkan> : IBinaryOp<T>
     }
 }
 
+public struct LeakyReluOp<T : ITorchVulkan> : IBinaryOp<T>
+{
+    public static T.Accum eval(T.Accum a, T.Accum b, Params<T.Accum> p) { return T.Accum.ext_gt(a, T.Accum.ext_zero()) ? a : a * p.p0; }
+}
+
+// b is the gradient
+public struct LeakyReluBackwardOp<T : ITorchVulkan> : IBinaryOp<T>
+{
+    public static T.Accum eval(T.Accum a, T.Accum b, Params<T.Accum> p) { return T.Accum.ext_gt(a, T.Accum.ext_zero()) ? b : b * p.p0; }
+}
+
 T.Accum operandValue<T : ITorchVulkan>(uint source, uint64_t address, uint64_t index, T.Accum scalar)
 {
     T.Accum v = loadOperand<T>(source, address, index, scalar);
@@ -255,6 +266,8 @@ T evaluate<T : ITorchVulkan>(T.Accum a, T.Accum b, Params<T.Accum> p)
     case 21: r = AddClampOp<T>.eval(a, b, p); break;
     case 22: r = LerpOp<T>.eval(a, b, p); break;
     case 23: r = RoundDecimalsOp<T>.eval(a, b, p); break;
+    case 24: r = LeakyReluOp<T>.eval(a, b, p); break;
+    case 25: r = LeakyReluBackwardOp<T>.eval(a, b, p); break;
     default: break;
     }
     if (IS_BOOL != 0) r = T.Accum.ext_nonzero(r) ? T.Accum.ext_one() : T.Accum.ext_zero();
