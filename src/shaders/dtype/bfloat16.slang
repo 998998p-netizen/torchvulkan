@@ -63,6 +63,10 @@ public extension BFloat16 : IDtypeOps
     public static bool ext_ge(BFloat16 a, BFloat16 b) { return float(a) >= float(b); }
     public static bool ext_nonzero(BFloat16 a) { return (bit_cast<uint16_t>(a) & uint16_t(0x7FFF)) != 0; }
     public static bool ext_isnan(BFloat16 a) { return isnan(float(a)); }
+    public static bool ext_sorts_before(BFloat16 a, BFloat16 b)
+    {
+        return orderedBits(int(uint(bit_cast<uint16_t>(a)) << 16)) < orderedBits(int(uint(bit_cast<uint16_t>(b)) << 16));
+    }
     public static BFloat16 ext_atan2(BFloat16 a, BFloat16 b) { return bf16FromFloat(float.ext_atan2(float(a), float(b))); }
     public static BFloat16 ext_exp(BFloat16 a) { return bf16FromFloat(float.ext_exp(float(a))); }
     public static BFloat16 ext_log(BFloat16 a) { return bf16FromFloat(float.ext_log(float(a))); }

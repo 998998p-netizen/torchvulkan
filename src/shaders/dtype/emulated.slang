@@ -194,6 +194,7 @@ public struct EmulatedFloat<C : IFloatCodec> : ITorchVulkan
     // by its bits: a subnormal float32 (float8_e8m0fnu's smallest value) is zero to GPU arithmetic
     public static bool ext_nonzero(This a) { return (asuint(a.v) & 0x7FFFFFFFu) != 0; }
     public static bool ext_isnan(This a) { return float.ext_isnan(a.v); }
+    public static bool ext_sorts_before(This a, This b) { return float.ext_sorts_before(a.v, b.v); }
     public static This ext_atan2(This a, This b) { return rounded(float.ext_atan2(a.v, b.v)); }
     public static This ext_exp(This a) { return rounded(float.ext_exp(a.v)); }
     public static This ext_log(This a) { return rounded(float.ext_log(a.v)); }
@@ -312,6 +313,7 @@ public struct EmulatedInt<C : IIntCodec> : ITorchVulkan
     public static bool ext_ge(This a, This b) { return int32_t.ext_ge(a.v, b.v); }
     public static bool ext_nonzero(This a) { return a.v != 0; }
     public static bool ext_isnan(This a) { return int32_t.ext_isnan(a.v); }
+    public static bool ext_sorts_before(This a, This b) { return int32_t.ext_sorts_before(a.v, b.v); }
     public static This ext_atan2(This a, This b) { return wrapped(int32_t.ext_atan2(a.v, b.v)); }
     public static This ext_exp(This a) { return wrapped(int32_t.ext_exp(a.v)); }
     public static This ext_log(This a) { return wrapped(int32_t.ext_log(a.v)); }

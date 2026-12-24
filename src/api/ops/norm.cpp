@@ -50,15 +50,10 @@ struct NormArgs {
     bool rms = false;
     bool stats_accum = false;
     uint32_t outputs = 0; // bit 0 grad_input, bit 1 grad_weight, bit 2 grad_bias
-    uint32_t groups = 0;  // group norm: groups per sample
-    uint32_t chunks = 0;  // group norm: partial sums per row, or the apply pass's workgroups
+    uint32_t groups = 0; // group norm: groups per sample
+    uint32_t chunks = 0; // group norm: partial sums per row, or the apply pass's workgroups
     bool channels_last = false;
 };
-
-uint64_t address_or_zero(const at::Tensor& t)
-{
-    return t.defined() ? get_tensor_address(t) : uint64_t(0);
-}
 
 uint32_t norm_workgroup_size(const DeviceContext* device)
 {
@@ -77,67 +72,40 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
     // the group norm passes keep their partial sums in the running_mean and running_var slots
     bool writes_running = a.update_running || mode == NormMode::GROUP_PARTIAL;
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(workgroupSizeX)
-       .push(static_cast<uint32_t>(a.weight.defined()))
-       .push(static_cast<uint32_t>(a.bias.defined()))
-       .push(static_cast<uint32_t>(a.training))
-       .push(static_cast<uint32_t>(a.update_running))
-       .push(static_cast<uint32_t>(a.rms))
-       .push(static_cast<uint32_t>(a.stats_accum))
-       .push(a.outputs)
-       .push(static_cast<uint32_t>(a.channels_last));
-
-    PushConstantBuilder pcs{};
-    pcs.push(address_or_zero(a.x))
-       .push(address_or_zero(a.dy))
-       .push(address_or_zero(a.y))
-       .push(address_or_zero(a.weight))
-       .push(address_or_zero(a.bias))
-       .push(address_or_zero(a.mean))
-       .push(address_or_zero(a.rstd))
-       .push(address_or_zero(a.running_mean))
-       .push(address_or_zero(a.running_var))
-       .push(address_or_zero(a.grad_weight))
-       .push(address_or_zero(a.grad_bias))
-       .push(a.outer)
-       .push(a.channels)
-       .push(a.inner)
-       .push(static_cast<float>(a.eps))
-       .push(static_cast<float>(a.momentum))
-       .push(a.groups)
-       .push(a.chunks);
-
-    std::vector<at::Tensor> reads, writes;
-    auto add = [](std::vector<at::Tensor>& list, const at::Tensor& t) { if (t.defined()) list.push_back(t); };
-    add(reads, a.x);
-    add(reads, a.dy);
-    add(reads, a.weight);
-    add(reads, a.bias);
-    if (!writes_running || a.update_running) {
-        add(reads, a.running_mean);
-        add(reads, a.running_var);
-    }
-    add(writes, a.y);
-    add(forward ? writes : reads, a.mean);
-    add(forward ? writes : reads, a.rstd);
-    if (writes_running) {
-        add(writes, a.running_mean);
-        add(writes, a.running_var);
-    }
-    add(writes, a.grad_weight);
-    add(writes, a.grad_bias);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::NORM, a.x.scalar_type()},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ writes,
-        groups, 1, 1
-    );
+    kernels::Norm::Spec spec{
+        .MODE = mode,
+        .WG_x = workgroupSizeX,
+        .HAS_WEIGHT = a.weight.defined(),
+        .HAS_BIAS = a.bias.defined(),
+        .TRAINING = a.training,
+        .UPDATE_RUNNING = a.update_running,
+        .RMS = a.rms,
+        .STATS_ACCUM = a.stats_accum,
+        .OUTPUTS = a.outputs,
+        .CHANNELS_LAST = a.channels_last,
+    };
+    Bindings io;
+    kernels::Norm::Push push{
+        .x = io.read(a.x),
+        .dy = io.read(a.dy),
+        .y = io.write(a.y),
+        .weight = io.read(a.weight),
+        .bias = io.read(a.bias),
+        .mean = forward ? io.write(a.mean) : io.read(a.mean),
+        .rstd = forward ? io.write(a.rstd) : io.read(a.rstd),
+        .running_mean = writes_running ? io.write(a.running_mean) : io.read(a.running_mean),
+        .running_var = writes_running ? io.write(a.running_var) : io.read(a.running_var),
+        .grad_weight = io.write(a.grad_weight),
+        .grad_bias = io.write(a.grad_bias),
+        .outer = a.outer,
+        .channels = a.channels,
+        .inner = a.inner,
+        .eps = static_cast<float>(a.eps),
+        .momentum = static_cast<float>(a.momentum),
+        .groups = a.groups,
+        .chunks = a.chunks,
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::NORM, a.x.scalar_type()}, device->default_subgroup_size, spec, push, io, groups);
 }
 
 bool can_use_norm_shader(const at::Tensor& input)
@@ -342,23 +310,21 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
 }
 
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::group_norm_shader(
-    const at::Tensor& input,
-    const at::Tensor& weight,
-    const at::Tensor& bias,
-    int64_t n,
-    int64_t c,
-    int64_t hw,
-    int64_t group,
-    double eps)
+    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, int64_t n, int64_t c, int64_t hw, int64_t group, double eps)
 {
-    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_GROUP_NORM_SHADER"); return v && std::string(v) == "0"; }();
+    static const bool disabled = [] {
+        const char* v = std::getenv("TORCHVULKAN_GROUP_NORM_SHADER");
+        return v && std::string(v) == "0";
+    }();
     if (disabled || !can_use_norm_shader(input) || n * hw == 0 || group <= 0 || c % group != 0) return std::nullopt;
     if ((weight.defined() && weight.device() != input.device()) || (bias.defined() && bias.device() != input.device())) return std::nullopt;
 
     at::ScalarType dtype = input.scalar_type();
     at::ScalarType compute = reduce_accumulate_dtype(dtype);
-    // a channels_last input is read and written in place of layout (a VAE's activations are), anything else contiguous
-    bool channels_last = input.dim() == 4 && !input.is_contiguous() && input.is_contiguous(at::MemoryFormat::ChannelsLast);
+    // a channels_last input is read and written in its own layout (a VAE's activations are), anything else contiguous. As on
+    // the CPU the strides decide: one sample viewed from tokens is laid out channels_last, but its batch stride says otherwise
+    bool channels_last = input.dim() == 4 && !input.is_contiguous() && input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+        input.suggest_memory_format() == at::MemoryFormat::ChannelsLast;
     NormArgs args;
     args.x = channels_last ? input : input.contiguous();
     args.weight = as_dtype(weight, dtype);

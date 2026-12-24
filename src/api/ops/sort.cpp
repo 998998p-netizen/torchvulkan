@@ -1,4 +1,6 @@
 #include <torch/extension.h>
+#include <ATen/ops/topk_meta.h>
+#include <ATen/ops/sort_meta.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtils.h>
 #include <cstdlib>
@@ -37,35 +39,30 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_sort_shader(const at:
     auto dispatch = [&](SortMode mode, uint64_t threads, uint32_t block, uint32_t distance) {
         int next = mode == SortMode::LOAD ? current : 1 - current;
 
-        SpecializationBuilder spd{};
-        spd.push(static_cast<uint32_t>(mode))
-           .push(static_cast<uint32_t>(descending))
-           .push(workgroupSizeX);
+        kernels::Sort::Spec spec{
+            .MODE = mode,
+            .DESCENDING = descending,
+            .WG_x = workgroupSizeX,
+        };
 
-        PushConstantBuilder pcs{};
-        pcs.push(get_tensor_address(keys[current]))
-           .push(get_tensor_address(positions[current]))
-           .push(get_tensor_address(keys[next]))
-           .push(get_tensor_address(positions[next]))
-           .push(get_tensor_address(lines))
-           .push(threads)
-           .push(static_cast<uint32_t>(n))
-           .push(static_cast<uint32_t>(padded))
-           .push(block)
-           .push(distance);
+        bool load = mode == SortMode::LOAD;
+        const at::Tensor none;
+        Bindings io;
+        kernels::Sort::Push push{
+            .keys_in = io.read(load ? none : keys[current]),
+            .positions_in = io.read(load ? none : positions[current]),
+            .keys_out = io.write(keys[next]),
+            .positions_out = io.write(positions[next]),
+            .input = io.read(load ? lines : none),
+            .threads = threads,
+            .n = static_cast<uint32_t>(n),
+            .padded = static_cast<uint32_t>(padded),
+            .block = block,
+            .distance = distance,
+        };
 
-        std::vector<at::Tensor> reads = {keys[current], positions[current]};
-        if (mode == SortMode::LOAD) reads = {lines};
-
-        device->shader_manager->dispatchShader(
-            ShaderKey{torchvulkan::Kernel::SORT, lines.scalar_type()},
-            device->default_subgroup_size,
-            spd.build(),
-            pcs.build(),
-            /* read = */ reads,
-            /* write = */ {keys[next], positions[next]},
-            get_group_count(threads, workgroupSizeX), 1, 1
-        );
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SORT, lines.scalar_type()}, device->default_subgroup_size, spec, push, io,
+            get_group_count(threads, workgroupSizeX), 1, 1);
         current = next;
     };
 
@@ -102,9 +99,19 @@ constexpr int64_t RADIX_MIN_LINE = 1024;
 std::optional<uint32_t> radix_kind(at::ScalarType dtype)
 {
     switch (dtype) {
-        case at::kLong: case at::kInt: case at::kShort: case at::kChar: return 0u;
-        case at::kByte: case at::kBool: case at::kUInt16: case at::kUInt32: case at::kUInt64: return 1u;
-        case at::kDouble: case at::kFloat: case at::kHalf: case at::kBFloat16: return 2u;
+        case at::kLong:
+        case at::kInt:
+        case at::kShort:
+        case at::kChar: return 0u;
+        case at::kByte:
+        case at::kBool:
+        case at::kUInt16:
+        case at::kUInt32:
+        case at::kUInt64: return 1u;
+        case at::kDouble:
+        case at::kFloat:
+        case at::kHalf:
+        case at::kBFloat16: return 2u;
         default: return std::nullopt;
     }
 }
@@ -152,48 +159,43 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_radix_sort(const at::
     struct Buffers {
         at::Tensor keys_in, payload_in, keys_out, payload_out, counts, range, values, indices;
     };
-    auto address = [](const at::Tensor& t) { return t.defined() ? get_tensor_address(t) : uint64_t(0); };
-    auto dispatch = [&](RadixMode mode, bool typed, bool key64, uint32_t shift, const Buffers& b,
-                        std::vector<at::Tensor> reads, std::vector<at::Tensor> writes, bool one_group) {
-        SpecializationBuilder spd{};
-        spd.push(static_cast<uint32_t>(mode))
-           .push(typed ? *kind : 0u)
-           .push(static_cast<uint32_t>(key64))
-           .push(static_cast<uint32_t>(typed && descending));
+    auto dispatch = [&](RadixMode mode, bool typed, bool key64, uint32_t shift, const Buffers& b, bool one_group) {
+        kernels::RadixSort::Spec spec{
+            .MODE = mode,
+            .KIND = typed ? *kind : 0u,
+            .KEY64 = key64,
+            .DESCENDING = typed && descending,
+        };
 
-        PushConstantBuilder pcs{};
-        pcs.push(get_tensor_address(lines))
-           .push(address(b.keys_in))
-           .push(address(b.payload_in))
-           .push(address(b.keys_out))
-           .push(address(b.payload_out))
-           .push(address(b.counts))
-           .push(address(b.range))
-           .push(b.values.defined() ? get_output_address(b.values) : uint64_t(0))
-           .push(b.indices.defined() ? get_output_address(b.indices) : uint64_t(0))
-           .push(static_cast<uint32_t>(total))
-           .push(static_cast<uint32_t>(n))
-           .push(static_cast<uint32_t>(tiles))
-           .push(shift)
-           .push(grid_x)
-           .push(uint32_t(0));
-
-        device->shader_manager->dispatchShader(
-            ShaderKey{torchvulkan::Kernel::RADIX_SORT, typed ? dtype : at::kInt},
-            device->default_subgroup_size,
-            spd.build(),
-            pcs.build(),
-            /* read = */ reads,
-            /* write = */ writes,
-            one_group ? 1 : grid_x, one_group ? 1 : grid_y, 1
-        );
+        const at::Tensor none;
+        bool reads_lines = mode == RadixMode::REDUCE || mode == RadixMode::LOAD || mode == RadixMode::FINISH;
+        bool writes_counts = mode == RadixMode::REDUCE || mode == RadixMode::COUNT || mode == RadixMode::SCAN;
+        Bindings io;
+        kernels::RadixSort::Push push{
+            .input = io.read(reads_lines ? lines : none),
+            .keys_in = io.read(b.keys_in),
+            .payload_in = io.read(b.payload_in),
+            .keys_out = io.write(b.keys_out),
+            .payload_out = io.write(b.payload_out),
+            .counts = writes_counts ? io.write(b.counts) : io.read(b.counts),
+            .range = mode == RadixMode::REDUCE_TOP ? io.write(b.range) : io.read(b.range),
+            .values = io.write(b.values),
+            .indices = io.write(b.indices),
+            .total = static_cast<uint32_t>(total),
+            .n = static_cast<uint32_t>(n),
+            .tiles = static_cast<uint32_t>(tiles),
+            .shift = shift,
+            .grid_x = grid_x,
+        };
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::RADIX_SORT, typed ? dtype : at::kInt}, device->default_subgroup_size, spec, push, io,
+            one_group ? 1 : grid_x, one_group ? 1 : grid_y, 1);
     };
 
     // the keys' range, on the host: it sets the number of passes
     at::Tensor partial = at::empty({tiles, 2}, options.dtype(at::kLong));
     at::Tensor range = at::empty({2}, options.dtype(at::kLong));
-    dispatch(RadixMode::REDUCE, true, false, 0, Buffers{.counts = partial}, {lines}, {partial}, false);
-    dispatch(RadixMode::REDUCE_TOP, false, false, 0, Buffers{.counts = partial, .range = range}, {partial}, {range}, true);
+    dispatch(RadixMode::REDUCE, true, false, 0, Buffers{.counts = partial}, false);
+    dispatch(RadixMode::REDUCE_TOP, false, false, 0, Buffers{.counts = partial, .range = range}, true);
     at::Tensor host_range = range.cpu();
     uint64_t lo = static_cast<uint64_t>(host_range[0].item<int64_t>());
     uint64_t hi = static_cast<uint64_t>(host_range[1].item<int64_t>());
@@ -207,22 +209,22 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_radix_sort(const at::
     at::Tensor keys[2] = {at::empty({total}, options.dtype(key_dtype)), passes > 1 ? at::empty({total}, options.dtype(key_dtype)) : at::Tensor()};
     at::Tensor payload[2] = {at::empty({total}, options.dtype(at::kInt)), passes > 0 ? at::empty({total}, options.dtype(at::kInt)) : at::Tensor()};
     at::Tensor counts = at::empty({RADIX_BINS * tiles}, options.dtype(at::kInt));
-    dispatch(RadixMode::LOAD, true, key64, static_cast<uint32_t>(key_bits), Buffers{.keys_out = keys[0], .payload_out = payload[0], .range = range},
-             {lines, range}, {keys[0], payload[0]}, false);
+    dispatch(RadixMode::LOAD, true, key64, static_cast<uint32_t>(key_bits), Buffers{.keys_out = keys[0], .payload_out = payload[0], .range = range}, false);
 
     int current = 0;
     for (int64_t pass = 0; pass < passes; pass++) {
         uint32_t shift = static_cast<uint32_t>(pass * RADIX_BITS);
         bool last = pass == passes - 1;
         int next = 1 - current;
-        dispatch(RadixMode::COUNT, false, key64, shift, Buffers{.keys_in = keys[current], .counts = counts}, {keys[current]}, {counts}, false);
-        dispatch(RadixMode::SCAN, false, key64, shift, Buffers{.counts = counts}, {counts}, {counts}, true);
+        dispatch(RadixMode::COUNT, false, key64, shift, Buffers{.keys_in = keys[current], .counts = counts}, false);
+        dispatch(RadixMode::SCAN, false, key64, shift, Buffers{.counts = counts}, true);
         // the last pass writes only positions: nothing reads its keys
-        Buffers b{.keys_in = keys[current], .payload_in = payload[current], .keys_out = last ? at::Tensor() : keys[next],
-                  .payload_out = payload[next], .counts = counts};
-        std::vector<at::Tensor> writes = {payload[next]};
-        if (!last) writes.push_back(keys[next]);
-        dispatch(RadixMode::SCATTER, false, key64, shift, b, {keys[current], payload[current], counts}, writes, false);
+        Buffers b{.keys_in = keys[current],
+            .payload_in = payload[current],
+            .keys_out = last ? at::Tensor() : keys[next],
+            .payload_out = payload[next],
+            .counts = counts};
+        dispatch(RadixMode::SCATTER, false, key64, shift, b, false);
         current = next;
     }
 
@@ -230,12 +232,15 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_radix_sort(const at::
     bool emulated = device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE;
     at::Tensor values = emulated ? at::Tensor() : at::empty({L, n}, options);
     at::Tensor indices = at::empty({L, n}, options.dtype(at::kLong));
-    std::vector<at::Tensor> outputs = {indices};
-    if (!emulated) outputs.push_back(values);
-    dispatch(RadixMode::FINISH, true, key64, 0, Buffers{.payload_in = payload[current], .values = values, .indices = indices},
-             {lines, payload[current]}, outputs, false);
+    dispatch(RadixMode::FINISH, true, key64, 0, Buffers{.payload_in = payload[current], .values = values, .indices = indices}, false);
     if (emulated) values = at::gather(lines, 1, indices);
     return std::make_tuple(values, indices);
+}
+
+void check_selectable(const at::Tensor& self, const char* name)
+{
+    at::ScalarType dtype = self.scalar_type();
+    TORCH_CHECK_NOT_IMPLEMENTED(dtype != at::kBool && !at::isComplexType(dtype), "\"", name, "\" not implemented for '", dtype, "'");
 }
 
 std::tuple<at::Tensor, at::Tensor> sort_along(const at::Tensor& self, int64_t dim, bool descending)
@@ -272,8 +277,8 @@ std::tuple<at::Tensor&, at::Tensor&> sort_stable_out_vulkan(
     at::Tensor& indices)
 {
     auto [sorted_values, sorted_indices] = sort_along(normalize_bool(self), dim, descending);
-    fill_out(values, sorted_values);
-    fill_out(indices, sorted_indices);
+    values.copy_(sorted_values);
+    indices.copy_(sorted_indices);
     return std::forward_as_tuple(values, indices);
 }
 
@@ -288,16 +293,14 @@ std::tuple<at::Tensor&, at::Tensor&> topk_out_vulkan(
 {
     int64_t k = k_.guard_int(__FILE__, __LINE__);
     int64_t d = c10::maybe_wrap_dim(dim, self.dim(), /*wrap_scalar=*/true);
-    int64_t size = self.dim() == 0 ? 1 : self.size(d);
-    TORCH_CHECK(k >= 0 && k <= size, "selected index k out of range");
 
     auto [sorted_values, sorted_indices] = sort_along(self, d, /*descending=*/largest);
     if (self.dim() > 0) {
         sorted_values = sorted_values.narrow(d, 0, k);
         sorted_indices = sorted_indices.narrow(d, 0, k);
     }
-    fill_out(values, sorted_values);
-    fill_out(indices, sorted_indices);
+    values.copy_(sorted_values);
+    indices.copy_(sorted_indices);
     return std::forward_as_tuple(values, indices);
 }
 
@@ -321,6 +324,7 @@ at::Tensor nan_count(const at::Tensor& self, int64_t dim)
 // the stable sort orders ties by position and NaNs last, which is the element the CPU's selection returns
 std::tuple<at::Tensor, at::Tensor> median_along(const at::Tensor& self, int64_t dim, bool keepdim, bool ignore_nan, const char* name)
 {
+    check_selectable(self, name);
     if (self.dim() == 0) return std::make_tuple(self.clone(), at::zeros({}, self.options().dtype(at::kLong)));
     int64_t d = c10::maybe_wrap_dim(dim, self.dim());
     int64_t n = self.size(d);
@@ -343,18 +347,12 @@ std::tuple<at::Tensor, at::Tensor> median_along(const at::Tensor& self, int64_t 
 
 std::tuple<at::Tensor&, at::Tensor&> median_dim_values_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
-    auto [v, i] = median_along(self, dim, keepdim, /*ignore_nan=*/false, "median");
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(median_along(self, dim, keepdim, /*ignore_nan=*/false, "median"), values, indices);
 }
 
 std::tuple<at::Tensor&, at::Tensor&> nanmedian_dim_values_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
-    auto [v, i] = median_along(self, dim, keepdim, /*ignore_nan=*/true, "nanmedian");
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(median_along(self, dim, keepdim, /*ignore_nan=*/true, "nanmedian"), values, indices);
 }
 
 at::Tensor median_all(const at::Tensor& self, bool ignore_nan, const char* name)
@@ -383,20 +381,14 @@ std::tuple<at::Tensor&, at::Tensor&> kthvalue_values_vulkan(const at::Tensor& se
     TORCH_CHECK_INDEX(self.dim() == 0 || n > 0, "kthvalue(): Expected reduction dim ", d, " to have non-zero size.");
     TORCH_CHECK(k >= 1 && k <= n, "kthvalue(): selected number k out of range for dimension ", d);
     at::assert_no_overlap(self, values);
-    if (self.dim() == 0) {
-        fill_out(values, self.clone());
-        fill_out(indices, at::zeros({}, self.options().dtype(at::kLong)));
-        return std::forward_as_tuple(values, indices);
-    }
+    check_selectable(self, "kthvalue");
+    if (self.dim() == 0) return fill_outs(std::make_tuple(self.clone(), at::zeros({}, self.options().dtype(at::kLong))), values, indices);
 
     auto [sorted, order] = sort_along(self, d, /*descending=*/false);
     std::vector<int64_t> kept_shape(self.sizes().begin(), self.sizes().end());
     kept_shape[d] = 1;
     at::Tensor position = at::full(kept_shape, k - 1, self.options().dtype(at::kLong));
-    auto [v, i] = select_sorted(sorted, order, d, position, keepdim);
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(select_sorted(sorted, order, d, position, keepdim), values, indices);
 }
 
 // the most frequent value, the smallest on a tie, at the index of its last occurrence
@@ -433,6 +425,7 @@ std::tuple<at::Tensor, at::Tensor> mode_vulkan(const at::Tensor& self_, int64_t 
     return std::make_tuple(values, indices);
 }
 
+// torch's mode.values takes only CPU, CUDA and XPU tensors
 std::tuple<at::Tensor&, at::Tensor&> mode_out_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
     TORCH_CHECK(values.device() == self.device(), "expected device '", self.device(), "' but got '", values.device(), "' for values output");
@@ -440,22 +433,19 @@ std::tuple<at::Tensor&, at::Tensor&> mode_out_vulkan(const at::Tensor& self, int
     TORCH_CHECK(values.scalar_type() == self.scalar_type(), "expected scalar type '", self.scalar_type(), "' but got '", values.scalar_type(),
         "' for values output");
     TORCH_CHECK(indices.scalar_type() == at::kLong, "expected scalar type 'Long' but got '", indices.scalar_type(), "' for indices output");
-    auto [v, idx] = mode_vulkan(self, dim, keepdim);
-    fill_out(values, v);
-    fill_out(indices, idx);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(mode_vulkan(self, dim, keepdim), values, indices);
 }
 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("sort.values_stable", &sort_stable_out_vulkan);
-    m.impl("topk.values", &topk_out_vulkan);
+    m.impl("sort.values_stable", &StructuredKernel<&sort_stable_out_vulkan, at::meta::structured_sort_stable>::out);
+    m.impl("topk.values", &StructuredKernel<&topk_out_vulkan, at::meta::structured_topk>::out);
     m.impl("median", &median_vulkan);
     m.impl("median.dim_values", &median_dim_values_vulkan);
     m.impl("nanmedian", &nanmedian_vulkan);
     m.impl("nanmedian.dim_values", &nanmedian_dim_values_vulkan);
     m.impl("kthvalue.values", &kthvalue_values_vulkan);
-    m.impl("mode", &mode_vulkan);
     m.impl("mode.values", &mode_out_vulkan);
+    m.impl("mode", &mode_vulkan);
 }

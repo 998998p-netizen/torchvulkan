@@ -76,17 +76,10 @@ public:
     explicit VulkanShaderManager(DeviceContext* device);
     ~VulkanShaderManager();
 
-    void dispatchShader(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t baseX = 0,
-        double estimate_ns = 0 // the dispatch's expected GPU time; 0 estimates it from the bytes it touches
-    );
+    // the tensors the kernel reads and writes are the ones `pushConstants` bound with read() and write()
+    void dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0,
+        double estimate_ns = 0); // the dispatch's expected GPU time; 0 estimates it from the bytes it touches
 
     void dispatchCopy(
         VulkanBuffer* src, uint64_t srcOffset,
@@ -95,19 +88,11 @@ public:
         VulkanBuffer* release_after = nullptr
     );
 
-    double getTimestamp(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t runs
-    );
+    double getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs);
 
     // builds the pipeline without recording anything (thread-safe)
-    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationArgs& specConstants);
+    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants);
 
     bool supportsTimestamps() const { return timestampValidBits > 0; }
     uint32_t resolveBinary(ShaderKey key) const;
@@ -149,24 +134,19 @@ private:
     double pending_ns = 0;
     double pending_given_ns = 0; // the part of pending_ns the callers estimated, for TORCHVULKAN_SUBMIT_LOG
 
-    void addPendingTime(const OpInfo& info, double estimate_ns);
-
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
 
-    OpInfo* buildComputeOp(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t baseX = 0
-    );
+    OpInfo* buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
+    // that the builders match the variant's reflected layout; each layout a call site builds is checked once
+    void checkLayout(uint32_t binary, const SpecializationBuilder& specConstants, const PushConstantBuilder* pushConstants);
+    std::mutex layout_mutex_;
+    std::vector<std::vector<uint64_t>> checkedLayouts;
     void submit();
     uint64_t registerMetadata(const Metadata& metadata);
     void trackPending(const MemoryRange& range);
+    void addPendingTime(const OpInfo& info, double estimate_ns);
     void flushIfPending();
 
     std::mutex cache_mutex_;
@@ -174,6 +154,7 @@ private:
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> shaderCache;
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> dispatchBaseCache;
     std::vector<VkShaderModule> shaderModuleCache;
+    std::vector<bool> keepsSubnormals; // which binaries work on float32 or bfloat16 values
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 
     ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase = false);

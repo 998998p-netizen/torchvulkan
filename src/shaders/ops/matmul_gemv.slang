@@ -46,7 +46,6 @@ struct GemvPushConstants
     uint M;
     uint N;
     uint K;
-    uint padding;
     float alpha;
     float beta;
 }

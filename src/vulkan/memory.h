@@ -2,6 +2,7 @@
 #include <volk.h>
 #include <c10/core/Storage.h>
 #include <c10/core/impl/COW.h>
+#include <ATen/core/TensorBase.h>
 
 #include "vk_mem_alloc.h"
 
@@ -76,8 +77,7 @@ inline VulkanBuffer* extract_buffer(const c10::Storage& storage)
 {
     // a CPU storage's data is not a VulkanBuffer: reading it as one hands the GPU an address made of tensor data, which
     // page-faults and resets the GPU. Ops check their arguments' devices; this catches any that don't.
-    TORCH_CHECK(storage.device_type() == c10::DeviceType::PrivateUse1,
-        "Expected all tensors to be on the same device, but a tensor on ", storage.device(),
+    TORCH_CHECK(storage.device_type() == c10::DeviceType::PrivateUse1, "Expected all tensors to be on the same device, but a tensor on ", storage.device(),
         " reached a vulkan kernel. Move it to the vulkan device first.");
     const c10::DataPtr& ptr = storage.data_ptr();
     if (is_storage_slice(ptr)) return extract_buffer(c10::Storage(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(static_cast<c10::StorageImpl*>(ptr.get_context()))));
@@ -92,4 +92,23 @@ inline uint64_t extract_buffer_offset(const c10::Storage& storage)
     c10::Storage parent_storage(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(parent));
     uint64_t start = static_cast<uint64_t>(static_cast<const char*>(ptr.get()) - static_cast<const char*>(parent->data_ptr().get()));
     return extract_buffer_offset(parent_storage) + start;
+}
+
+inline uint64_t get_tensor_address(const at::TensorBase& t)
+{
+    VulkanBuffer* buffer = extract_buffer(t.storage());
+    return buffer->bufferAddress() + extract_buffer_offset(t.storage()) + t.storage_offset() * t.element_size();
+}
+
+inline void materialize_cow(const at::TensorBase& t)
+{
+    if (t.defined() && c10::impl::cow::is_cow_data_ptr(t.storage().data_ptr())) {
+        c10::impl::cow::materialize_cow(t.storage().unsafeGetStorageImpl());
+    }
+}
+
+inline uint64_t get_output_address(const at::TensorBase& t)
+{
+    materialize_cow(t);
+    return get_tensor_address(t);
 }
