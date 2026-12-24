@@ -3,6 +3,7 @@
 #include <ATen/SDPBackend.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/transformers/attention.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -528,11 +529,34 @@ TuneDispatch attention_forward_dispatch(
     return d;
 }
 
-// as [B, L, Hq, Dv] underneath when the query is [B, L, Hq, D], so merging the heads back is a view
+// PyTorch's meta function promises an output in the query's dimension order. The transposes and views around attention
+// then need no copy, and a graph that torch.compile traced views the output as laid out that way
+std::vector<int64_t> output_strides(const at::Tensor& query, at::IntArrayRef sizes)
+{
+    auto step = [&](int64_t d) { return query.stride(d) ? query.stride(d) : std::numeric_limits<int64_t>::max(); };
+    std::vector<int64_t> order = {0, 1, 2, 3};
+    std::stable_sort(order.begin(), order.end(), [&](int64_t x, int64_t y) { return step(x) < step(y); });
+    std::vector<int64_t> strides(4);
+    int64_t stride = 1;
+    for (int64_t d : order) {
+        strides[d] = stride;
+        stride *= sizes[d];
+    }
+    return strides;
+}
+
+bool has_strides(const at::Tensor& x, at::IntArrayRef strides)
+{
+    for (int64_t d = 0; d < x.dim(); d++) if (x.size(d) > 1 && x.stride(d) != strides[d]) return false;
+    return true;
+}
+
 at::Tensor attention_output(const Attention& a)
 {
-    if (a.q.stride(1) < a.q.stride(2)) return at::empty({a.B, a.L, a.Hq, a.Dv}, a.q.options()).transpose(1, 2);
-    return at::empty({a.B, a.Hq, a.L, a.Dv}, a.q.options());
+    std::vector<int64_t> sizes = {a.B, a.Hq, a.L, a.Dv};
+    std::vector<int64_t> strides = output_strides(a.q, sizes);
+    // the kernels write each row contiguous
+    return strides[3] == 1 ? at::empty_strided(sizes, strides, a.q.options()) : at::empty(sizes, a.q.options());
 }
 
 // out is the splits' outputs weighted by exp(lse_split - lse); a split that saw no unmasked key (lse +inf) drops out
@@ -977,9 +1001,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, c10::SymInt, c10::Sym
     } else {
         std::tie(out, lse) = chunked_forward(a, attention_output(a));
     }
+    std::vector<int64_t> strides = output_strides(query, out.sizes());
+    if (!has_strides(out, strides)) out = at::empty_strided(out.sizes(), strides, query.options()).copy_(out);
 
     at::Tensor philox = at::empty({}, at::TensorOptions().dtype(at::kLong));
     return {out, lse, at::Tensor(), at::Tensor(), c10::SymInt(a.L), c10::SymInt(a.S), philox, philox.clone(), at::empty({0}, query.options())};
+}
+
+// the gradients' promised layout is their input's (empty_like); the kernels write them contiguous
+at::Tensor in_layout_of(const at::Tensor& grad, const at::Tensor& input)
+{
+    at::Tensor out = at::empty_like(input);
+    return has_strides(grad, out.strides()) ? grad.to(input.scalar_type()) : out.copy_(grad);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sdpa_backward_vulkan(
@@ -1006,11 +1039,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sdpa_backward_vulkan(
     if (!grad_input_mask[0] && !grad_input_mask[1] && !grad_input_mask[2] && !grad_input_mask[3]) return {};
 
     bool want_bias = grad_input_mask[3] && attn_bias.defined();
-    if (!want_bias) {
-        std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused = fused_backward(a, grad_out, out, logsumexp);
-        if (fused) return {std::get<0>(*fused), std::get<1>(*fused), std::get<2>(*fused), at::Tensor()};
-    }
-    return chunked_backward(a, grad_out, out, logsumexp, want_bias);
+    at::Tensor grad_q, grad_k, grad_v, grad_bias;
+    std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused;
+    if (!want_bias) fused = fused_backward(a, grad_out, out, logsumexp);
+    if (fused) std::tie(grad_q, grad_k, grad_v) = *fused;
+    else std::tie(grad_q, grad_k, grad_v, grad_bias) = chunked_backward(a, grad_out, out, logsumexp, want_bias);
+
+    return {in_layout_of(grad_q, query), in_layout_of(grad_k, key), in_layout_of(grad_v, value),
+            want_bias ? in_layout_of(grad_bias, attn_bias) : at::Tensor()};
 }
 
 } // namespace
