@@ -21,6 +21,8 @@ public struct WinogradPushConstants
     public int pad_w;
     public uint out_height;
     public uint out_width;
+    // the first tile of this chunk: `tiles` counts the chunk's tiles, which are the transformed buffers' columns
+    public uint tile_base;
 }
 
 // G g G^T, with FLIP the filter [col, row] rotated 180 degrees
@@ -61,11 +63,13 @@ public struct TileAt
     public uint h;
     public uint w;
 
+    // `tile` is a column of this chunk; its place in the image counts from the chunk's first tile
     public __init(uint tile, WinogradPushConstants pcs)
     {
         uint per_item = pcs.tiles_h * pcs.tiles_w;
-        item = tile / per_item;
-        uint rest = tile - item * per_item;
+        uint image_tile = pcs.tile_base + tile;
+        item = image_tile / per_item;
+        uint rest = image_tile - item * per_item;
         uint th = rest / pcs.tiles_w;
         h = 2 * th;
         w = 2 * (rest - th * pcs.tiles_w);
