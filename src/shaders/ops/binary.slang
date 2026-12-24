@@ -295,13 +295,24 @@ void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
         uint count = uint(min(uint64_t(VEC_SIZE), pcs.numel - first));
 
         T res[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
+        T.Accum a[VEC_SIZE];
+        T.Accum b[VEC_SIZE];
+        if (count == VEC_SIZE)
         {
-            uint64_t i = first + min(uint(k), count - 1);
-            T.Accum a = operandValue<T>(A_SOURCE, pcs.tensor_a, i, scalar_a);
-            T.Accum b = operandValue<T>(B_SOURCE, pcs.tensor_b, i, scalar_b);
-            res[k] = evaluate<T>(a, b, p);
+            // constant offsets, so a driver can read the whole vector at once
+            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) a[k] = operandValue<T>(A_SOURCE, pcs.tensor_a, first + uint64_t(k), scalar_a);
+            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) b[k] = operandValue<T>(B_SOURCE, pcs.tensor_b, first + uint64_t(k), scalar_b);
         }
+        else
+        {
+            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
+            {
+                uint64_t i = first + min(uint(k), count - 1);
+                a[k] = operandValue<T>(A_SOURCE, pcs.tensor_a, i, scalar_a);
+                b[k] = operandValue<T>(B_SOURCE, pcs.tensor_b, i, scalar_b);
+            }
+        }
+        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) res[k] = evaluate<T>(a[k], b[k], p);
         T.storeVec<VEC_SIZE>(pcs.tensor_out, first, res, count);
         return;
     }
