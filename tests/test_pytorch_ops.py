@@ -654,5 +654,26 @@ def test_subnormals_are_kept():
             assert torch.equal(op(x.to("vulkan")).cpu(), op(x)), f"{dtype} op {i}"
 
 
+def test_atan_and_atan2_accuracy():
+    """Vulkan allows the built-in atan and atan2 an error of 4096 ulp, and leaves the signs of zeros and tiny or huge inputs to the driver"""
+    generator = torch.Generator().manual_seed(0)
+    y, x = (torch.randn(20000, generator=generator) for _ in range(2))
+    for scale_y, scale_x in ((1, 1), (1e-4, 1), (1, 1e-4), (1e37, 1e37), (1e-37, 1e-37)):
+        a, b = y * scale_y, x * scale_x
+        for actual, exact in ((torch.atan2(a.to("vulkan"), b.to("vulkan")), torch.atan2(a.double(), b.double())), (a.to("vulkan").atan(), a.double().atan())):
+            normal = exact.abs() >= torch.finfo(torch.float32).tiny
+            relative = ((actual.cpu().double() - exact) / exact)[normal].abs().max().item()
+            assert relative < 1e-6, f"scales {scale_y}, {scale_x}: relative error {relative}"
+
+    values = torch.tensor([0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf"), float("nan"), 3e38, -3e38])
+    tiny = torch.finfo(torch.float32).tiny  # atan2(1, 3e38) is subnormal, which a driver may flush
+    y, x = (t.flatten() for t in torch.meshgrid(values, values, indexing="ij"))
+    for dtype in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+        expected, actual = torch.atan2(y.to(dtype), x.to(dtype)), torch.atan2(y.to(dtype).to("vulkan"), x.to(dtype).to("vulkan")).cpu()
+        torch.testing.assert_close(actual, expected, rtol=1e-6 if dtype in (torch.float64, torch.float32) else 2e-2, atol=tiny, equal_nan=True)
+        numbers = ~expected.isnan()
+        assert torch.equal(actual.signbit()[numbers], expected.signbit()[numbers]), dtype
+
+
 if __name__ == '__main__':
     run_tests()

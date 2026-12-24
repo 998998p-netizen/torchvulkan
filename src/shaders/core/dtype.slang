@@ -272,11 +272,59 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
         return orderedBits(bit_cast<int>(a)) < orderedBits(bit_cast<int>(b));
     }
 
-    public static T ext_atan2(T a, T b)
+    static bool _negative(T a)
     {
-        if (a == T(0) && b == T(0)) return T(0);
-        if (sizeof(T) != 4) return T(atan2(a.toFloat(), b.toFloat()));
-        return atan2(a, b);
+        if (sizeof(T) == 8) return bit_cast<int64_t>(a) < 0;
+        return bit_cast<int>(a) < 0;
+    }
+
+    // |a| * 2^64, by the bits where a GPU would read a float32 subnormal as zero
+    static T _abs_scaled_up(T a)
+    {
+        if (sizeof(T) == 4)
+        {
+            uint bits = bit_cast<uint>(a) & 0x7FFFFFFFu;
+            if (bits < 0x00800000u) return T(float(bits) * 2.5849394142282115e-26f);
+        }
+        return abs(a) * T(18446744073709551616.0);
+    }
+
+    // Vulkan allows the built-in atan and atan2 an error of 4096 ulp, and Mesa's are 350 off near an axis. This is
+    // atan(t) = t + t^3 P(t^2) with a minimax P, for t = min / max of the magnitudes: under 4 ulp in float32.
+    // P is float32 for float64 too
+    public static T ext_atan2(T y, T x)
+    {
+        if (isnan(y) || isnan(x)) return y + x;
+        T ax = abs(x);
+        T ay = abs(y);
+        // GPUs divide via 1 / max, which flushes to zero once it's subnormal
+        if (max(ax, ay) < T(1)) { ax = _abs_scaled_up(x); ay = _abs_scaled_up(y); }
+        else if (max(ax, ay) > T(1.0e30)) { ax *= T(5.421010862427522e-20); ay *= T(5.421010862427522e-20); }
+
+        bool steep = ay > ax;
+        T m = steep ? ay : ax;
+        T n = steep ? ax : ay;
+        T t = n / m;
+        if (n == m) t = T(1);
+        else if (isinf(m)) t = T(0);
+        if (m == T(0)) t = T(0);
+
+        T t2 = t * t;
+        float s = t2.toFloat();
+        float p = 0.00292069f;
+        p = p * s - 0.01636792f;
+        p = p * s + 0.043211848f;
+        p = p * s - 0.07552213f;
+        p = p * s + 0.10666004f;
+        p = p * s - 0.14211056f;
+        p = p * s + 0.19993773f;
+        p = p * s - 0.33333153f;
+        T r = t + t * t2 * T(p);
+
+        // pi and pi / 2 as their float32 value plus the rest
+        if (steep) r = T(1.5707963705062866) + (_negative(x) ? T(-4.371139000186241e-8) + r : T(-4.371139000186241e-8) - r);
+        else if (_negative(x)) r = T(3.1415927410125732) + (T(-8.742278000372483e-8) - r);
+        return _negative(y) ? -r : r;
     }
 
     public static T ext_exp(T a) { if (sizeof(T) == 8) return T(exp(a.toFloat())); return exp(a); }
@@ -296,7 +344,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     public static T ext_tan(T a) { if (sizeof(T) == 8) return T(tan(a.toFloat())); return tan(a); }
     public static T ext_asin(T a) { if (sizeof(T) == 8) return T(asin(a.toFloat())); return asin(a); }
     public static T ext_acos(T a) { if (sizeof(T) == 8) return T(acos(a.toFloat())); return acos(a); }
-    public static T ext_atan(T a) { if (sizeof(T) == 8) return T(atan(a.toFloat())); return atan(a); }
+    public static T ext_atan(T a) { return ext_atan2(a, T(1)); }
     public static T ext_sinh(T a) { if (sizeof(T) == 8) return T(sinh(a.toFloat())); return sinh(a); }
     public static T ext_cosh(T a) { if (sizeof(T) == 8) return T(cosh(a.toFloat())); return cosh(a); }
     // Vulkan defines tanh's precision through (e^x - e^-x) / (e^x + e^-x), so drivers may overflow to
