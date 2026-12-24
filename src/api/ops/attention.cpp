@@ -655,7 +655,7 @@ void run(const Attention& a, const TuneConfig& config, const Pass& pass)
             TuneDispatch slice = d;
             slice.baseX = static_cast<uint32_t>(x0);
             slice.groupX = static_cast<uint32_t>(std::min(per_slice, blocks - x0));
-            dispatch_tuned_shader(device, slice);
+            dispatch_tuned_shader(device, slice, tuned_ns(config, slice));
             if (slices > 1) device->flush();
         }
     }

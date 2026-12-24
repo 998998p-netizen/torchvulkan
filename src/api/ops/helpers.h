@@ -147,9 +147,20 @@ TuneDispatch kernel_dispatch(ShaderKey key, uint32_t subgroupSize, const Spec& s
     return d;
 }
 
-inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
+// a dispatch's expected time from its tuned config, scaled to its grid: the tuned dispatch may have been a
+// different size in the same tuning bucket, or this one a slice or batch chunk of it; 0 when unknown
+inline double tuned_ns(const TuneConfig& config, const TuneDispatch& d)
 {
-    device->shader_manager->dispatchShader(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, d.baseX);
+    if (config.ns <= 0) return 0;
+    if (config.groups == 0) return config.ns;
+    return config.ns * static_cast<double>(uint64_t(d.groupX) * d.groupY * d.groupZ) / static_cast<double>(config.groups);
+}
+
+// estimate_ns: the dispatch's expected GPU time (tuned_ns), so the shader manager can end a submission before it
+// runs long enough to trip a GPU watchdog; 0 lets it guess from the bytes the dispatch touches
+inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d, double estimate_ns = 0)
+{
+    device->shader_manager->dispatchShader(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, d.baseX, estimate_ns);
 }
 
 template <typename Spec, typename Push>

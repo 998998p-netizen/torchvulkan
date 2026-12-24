@@ -420,7 +420,8 @@ at::Tensor dispatch_matmul_simd_shader(
     // the batch is the grid's z dimension, so it goes in chunks of the device's limit
     for (int64_t b0 = 0; b0 < B; b0 += max_batch)
     {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
+        TuneDispatch d = make_dispatch(config, b0, std::min(max_batch, B - b0));
+        dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }
 
     return finish_matmul_output(out, shape);
@@ -652,7 +653,8 @@ at::Tensor dispatch_matmul_coop_shader(
 
     for (int64_t b0 = 0; b0 < B; b0 += max_batch)
     {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
+        TuneDispatch d = make_dispatch(config, b0, std::min(max_batch, B - b0));
+        dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }
 
     return finish_matmul_output(out, shape);
@@ -788,7 +790,8 @@ at::Tensor dispatch_matmul_gemv(
     if (config.empty()) return {};
     for (int64_t b0 = 0; b0 < B; b0 += max_batch)
     {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
+        TuneDispatch d = make_dispatch(config, b0, std::min(max_batch, B - b0));
+        dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }
     return finish_matmul_output(out, shape);
 }
@@ -1071,7 +1074,8 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
                       .add("direct_aligned", coop.direct_aligned);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, make_space, make_dispatch);
     if (config.empty() || config["kernel"] == SIMD_KERNEL) return run_scalar();
-    dispatch_tuned_shader(device, make_dispatch(config));
+    TuneDispatch d = make_dispatch(config);
+    dispatch_tuned_shader(device, d, tuned_ns(config, d));
     if (!result.is_same(out)) out.copy_(result);
     return out;
 }

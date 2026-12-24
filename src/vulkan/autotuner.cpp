@@ -196,6 +196,7 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
         try {
             TuneDispatch d = build(cached);
             cached.ns = first_look(d) + d.extra_ns;
+            cached.groups = uint64_t(d.groupX) * d.groupY * d.groupZ;
         } catch (const c10::Error&) {
             // left unknown
         }
@@ -206,6 +207,10 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
     }
 
     TuneConfig best = fastest(space, build);
+    if (!best.empty()) {
+        TuneDispatch d = build(best);
+        best.groups = uint64_t(d.groupX) * d.groupY * d.groupZ;
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto [it, inserted] = results_.emplace(key, std::move(best));
@@ -220,7 +225,7 @@ void Autotuner::load()
     path_ = device->cache.cachePath("tuning", "txt");
     if (path_.empty()) return;
 
-    // one line per result: binary hash, tuned id, the config's values, then ns=<its time>; a later line wins
+    // one line per result: binary hash, tuned id, the config's values, then ns=<its time> and groups=<its workgroups>; a later line wins
     std::ifstream file(path_);
     std::string line;
     while (std::getline(file, line))
@@ -231,8 +236,10 @@ void Autotuner::load()
         TuneConfig config;
         for (uint32_t value; fields >> std::dec >> value;) config.values.push_back(value);
         fields.clear();
-        std::string ns;
-        if (fields >> ns && ns.rfind("ns=", 0) == 0) config.ns = std::strtod(ns.c_str() + 3, nullptr);
+        for (std::string field; fields >> field;) {
+            if (field.starts_with("ns=")) config.ns = std::strtod(field.c_str() + 3, nullptr);
+            if (field.starts_with("groups=")) config.groups = std::strtoull(field.c_str() + 7, nullptr, 10);
+        }
         stored_[{hash, tuned_id}] = std::move(config);
     }
 }
@@ -246,6 +253,7 @@ void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
     line << std::hex << hash << ' ' << tuned_id << std::dec;
     for (uint32_t value : config.values) line << ' ' << value;
     if (config.ns > 0 && std::isfinite(config.ns)) line << " ns=" << static_cast<uint64_t>(config.ns);
+    if (config.groups > 0) line << " groups=" << config.groups;
     line << '\n';
 
     // appended in one write, so processes tuning at the same time interleave whole lines
