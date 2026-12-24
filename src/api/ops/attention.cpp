@@ -93,7 +93,8 @@ std::vector<int64_t> output_strides(const at::Tensor& query, at::IntArrayRef siz
 
 bool has_strides(const at::Tensor& x, at::IntArrayRef strides)
 {
-    for (int64_t d = 0; d < x.dim(); d++) if (x.size(d) > 1 && x.stride(d) != strides[d]) return false;
+    for (int64_t d = 0; d < x.dim(); d++)
+        if (x.size(d) > 1 && x.stride(d) != strides[d]) return false;
     return true;
 }
 

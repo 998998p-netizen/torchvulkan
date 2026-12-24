@@ -99,9 +99,19 @@ constexpr int64_t RADIX_MIN_LINE = 1024;
 std::optional<uint32_t> radix_kind(at::ScalarType dtype)
 {
     switch (dtype) {
-        case at::kLong: case at::kInt: case at::kShort: case at::kChar: return 0u;
-        case at::kByte: case at::kBool: case at::kUInt16: case at::kUInt32: case at::kUInt64: return 1u;
-        case at::kDouble: case at::kFloat: case at::kHalf: case at::kBFloat16: return 2u;
+        case at::kLong:
+        case at::kInt:
+        case at::kShort:
+        case at::kChar: return 0u;
+        case at::kByte:
+        case at::kBool:
+        case at::kUInt16:
+        case at::kUInt32:
+        case at::kUInt64: return 1u;
+        case at::kDouble:
+        case at::kFloat:
+        case at::kHalf:
+        case at::kBFloat16: return 2u;
         default: return std::nullopt;
     }
 }
@@ -209,8 +219,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_radix_sort(const at::
         dispatch(RadixMode::COUNT, false, key64, shift, Buffers{.keys_in = keys[current], .counts = counts}, false);
         dispatch(RadixMode::SCAN, false, key64, shift, Buffers{.counts = counts}, true);
         // the last pass writes only positions: nothing reads its keys
-        Buffers b{.keys_in = keys[current], .payload_in = payload[current], .keys_out = last ? at::Tensor() : keys[next],
-                  .payload_out = payload[next], .counts = counts};
+        Buffers b{.keys_in = keys[current],
+            .payload_in = payload[current],
+            .keys_out = last ? at::Tensor() : keys[next],
+            .payload_out = payload[next],
+            .counts = counts};
         dispatch(RadixMode::SCATTER, false, key64, shift, b, false);
         current = next;
     }

@@ -50,8 +50,8 @@ struct NormArgs {
     bool rms = false;
     bool stats_accum = false;
     uint32_t outputs = 0; // bit 0 grad_input, bit 1 grad_weight, bit 2 grad_bias
-    uint32_t groups = 0;  // group norm: groups per sample
-    uint32_t chunks = 0;  // group norm: partial sums per row, or the apply pass's workgroups
+    uint32_t groups = 0; // group norm: groups per sample
+    uint32_t chunks = 0; // group norm: partial sums per row, or the apply pass's workgroups
     bool channels_last = false;
 };
 
@@ -310,16 +310,12 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
 }
 
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::group_norm_shader(
-    const at::Tensor& input,
-    const at::Tensor& weight,
-    const at::Tensor& bias,
-    int64_t n,
-    int64_t c,
-    int64_t hw,
-    int64_t group,
-    double eps)
+    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, int64_t n, int64_t c, int64_t hw, int64_t group, double eps)
 {
-    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_GROUP_NORM_SHADER"); return v && std::string(v) == "0"; }();
+    static const bool disabled = [] {
+        const char* v = std::getenv("TORCHVULKAN_GROUP_NORM_SHADER");
+        return v && std::string(v) == "0";
+    }();
     if (disabled || !can_use_norm_shader(input) || n * hw == 0 || group <= 0 || c % group != 0) return std::nullopt;
     if ((weight.defined() && weight.device() != input.device()) || (bias.defined() && bias.device() != input.device())) return std::nullopt;
 

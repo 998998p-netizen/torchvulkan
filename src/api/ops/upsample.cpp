@@ -320,7 +320,10 @@ at::Tensor resample_backward(const at::Tensor& grad_output, const std::vector<in
 // pass per axis. Returns false where that doesn't hold (then the separable path runs).
 bool nearest_by_factor(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, at::Tensor& out)
 {
-    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_NEAREST_COPY"); return v && std::string(v) == "0"; }();
+    static const bool disabled = [] {
+        const char* v = std::getenv("TORCHVULKAN_NEAREST_COPY");
+        return v && std::string(v) == "0";
+    }();
     int64_t dims = static_cast<int64_t>(output_size.size());
     if (disabled || self.numel() == 0 || !out.is_non_overlapping_and_dense()) return false;
     check_resample_dtype(self, ResampleMode::NEAREST, dims); // the same dtypes as the separable path
@@ -347,14 +350,12 @@ at::Tensor& resample_nearest(const at::Tensor& self, const std::vector<int64_t>&
     return out.copy_(resample_forward(self, output_size, scales, mode, false));
 }
 
-at::Tensor& upsample_nearest1d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
+at::Tensor& upsample_nearest1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
     return resample_nearest(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, out);
 }
 
-at::Tensor& upsample_nearest_exact1d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
+at::Tensor& upsample_nearest_exact1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
     return resample_nearest(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, out);
 }
@@ -371,14 +372,14 @@ at::Tensor& upsample_nearest_exact2d_vulkan(
     return resample_nearest(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, out);
 }
 
-at::Tensor& upsample_nearest3d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
+at::Tensor& upsample_nearest3d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h,
+    c10::optional<double> scales_w, at::Tensor& out)
 {
     return resample_nearest(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, out);
 }
 
-at::Tensor& upsample_nearest_exact3d_vulkan(
-    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
+at::Tensor& upsample_nearest_exact3d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d,
+    c10::optional<double> scales_h, c10::optional<double> scales_w, at::Tensor& out)
 {
     return resample_nearest(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, out);
 }

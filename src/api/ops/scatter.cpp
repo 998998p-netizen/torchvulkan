@@ -41,15 +41,8 @@ ScatterMode scatter_mode_from_name(std::string_view reduce)
     TORCH_CHECK(false, "reduce argument must be either sum, prod, mean, amax or amin, got ", reduce);
 }
 
-void dispatch_scatter_shader(
-    const at::Tensor& out,
-    const at::Tensor& self,
-    const at::Tensor& src,
-    const at::Tensor& keys,
-    const at::Tensor& order,
-    ScatterMode mode,
-    bool include_self,
-    int64_t inner = 1)
+void dispatch_scatter_shader(const at::Tensor& out, const at::Tensor& self, const at::Tensor& src, const at::Tensor& keys, const at::Tensor& order,
+    ScatterMode mode, bool include_self, int64_t inner = 1)
 {
     // an empty output has no buffer to address
     uint64_t count = keys.numel();
@@ -115,8 +108,8 @@ at::Tensor as_kernel_dtype(const at::Tensor& t, at::ScalarType kernel, ScatterMo
 // in_place writes into a contiguous self of the kernel's dtype: the kernel touches only the keyed elements.
 // inner > 1: each key addresses a row of inner contiguous elements of self, and src holds a row per key (a real
 // dtype only). order, when defined, is the stable sort already done for keys, which are then sorted
-at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at::Tensor& src, ScatterMode mode, bool include_self,
-                        bool in_place = false, int64_t inner = 1, const at::Tensor& order = at::Tensor())
+at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at::Tensor& src, ScatterMode mode, bool include_self, bool in_place = false,
+    int64_t inner = 1, const at::Tensor& order = at::Tensor())
 {
     TORCH_INTERNAL_ASSERT((inner == 1 && !order.defined()) || (!self.is_complex() && mode != ScatterMode::DIRECT));
     at::ScalarType dtype = self.scalar_type();
@@ -255,7 +248,7 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
     // over a 64-wide head dim: 196,608 keys instead of 12.6M)
     int64_t rows_ndim = ndim;
     while (rows_ndim - 1 > dim && idx.dim() == ndim && (idx.stride(rows_ndim - 1) == 0 || idx.size(rows_ndim - 1) == 1) &&
-           idx.size(rows_ndim - 1) == s.size(rows_ndim - 1)) {
+        idx.size(rows_ndim - 1) == s.size(rows_ndim - 1)) {
         rows_ndim--;
     }
     int64_t inner = c10::multiply_integers(s.sizes().slice(rows_ndim));

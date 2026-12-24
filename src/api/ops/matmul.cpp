@@ -679,12 +679,7 @@ const uint32_t GEMV_MAX_OUT = 64 * 8;
 
 // the product of a few rows on the gemv kernel, or an undefined tensor where it doesn't apply
 at::Tensor dispatch_matmul_gemv(
-    const at::Tensor& self_,
-    const at::Tensor& other_,
-    const at::Tensor& bias_,
-    const at::Scalar& alpha,
-    const at::Scalar& beta,
-    MatmulActivation activation)
+    const at::Tensor& self_, const at::Tensor& other_, const at::Tensor& bias_, const at::Scalar& alpha, const at::Scalar& beta, MatmulActivation activation)
 {
     DeviceContext* device = get_device_context(self_);
     if (!device->support_subgroup_control || !device->support_subgroup_arithmetic) return {};
@@ -703,7 +698,8 @@ at::Tensor dispatch_matmul_gemv(
     if (dtype == at::kHalf && (!device->support_float16 || !device->support_int16)) return {};
     bool valve = dtype == at::kHalf && device->support_dot2_f16_f32;
     torchvulkan::Kernel kernel = bf16 ? torchvulkan::Kernel::MATMUL_GEMV_BF16
-        : valve ? torchvulkan::Kernel::MATMUL_GEMV_VALVE : torchvulkan::Kernel::MATMUL_GEMV;
+        : valve                       ? torchvulkan::Kernel::MATMUL_GEMV_VALVE
+                                      : torchvulkan::Kernel::MATMUL_GEMV;
     if (!can_dispatch(device, kernel, dtype)) return {};
 
     const uint32_t elems = 16 / static_cast<uint32_t>(c10::elementSize(dtype));
@@ -716,8 +712,8 @@ at::Tensor dispatch_matmul_gemv(
     if (!b_kmajor && !b_nmajor) return {};
 
     uint32_t has_bias = (bias_.defined() && beta.toDouble() != 0.0) ? 1 : 0;
-    TORCH_CHECK(activation != MatmulActivation::GELU || at::isFloatingType(dtype),
-        "torchvulkan [ERROR]: gelu is only defined for floating point matmuls, not ", dtype);
+    TORCH_CHECK(
+        activation != MatmulActivation::GELU || at::isFloatingType(dtype), "torchvulkan [ERROR]: gelu is only defined for floating point matmuls, not ", dtype);
     MatmulOperands ops = prepare_matmul_operands(shape.self, shape.other, bias_, has_bias, dtype, M, K, N, B, shape.batch_shape);
     // a broadcast batch can come back as a copy: check the operands the kernel reads
     if (ops.self_b.stride(2) != 1 || (b_kmajor ? ops.other_b.stride(1) != 1 : ops.other_b.stride(2) != 1)) return {};
@@ -731,7 +727,8 @@ at::Tensor dispatch_matmul_gemv(
     if (!fits_matmul_indexing(ops, out)) return {};
 
     std::vector<uint32_t> subgroups;
-    for (uint32_t s : subgroup_size_options(device)) if (s >= 8 && s <= GEMV_THREADS) subgroups.push_back(s);
+    for (uint32_t s : subgroup_size_options(device))
+        if (s >= 8 && s <= GEMV_THREADS) subgroups.push_back(s);
     if (subgroups.empty()) return {};
 
     const int64_t max_batch = device->properties.limits.maxComputeWorkGroupCount[2];
@@ -766,8 +763,8 @@ at::Tensor dispatch_matmul_gemv(
             .alpha = static_cast<float>(alpha.toDouble()),
             .beta = static_cast<float>(beta.toDouble()),
         };
-        return kernel_dispatch(
-            ShaderKey{kernel, dtype}, config["subgroup"], spec, push, io, static_cast<uint32_t>(ceil_div(N, columns_of(config))), 1, static_cast<uint32_t>(batch));
+        return kernel_dispatch(ShaderKey{kernel, dtype}, config["subgroup"], spec, push, io, static_cast<uint32_t>(ceil_div(N, columns_of(config))), 1,
+            static_cast<uint32_t>(batch));
     };
 
     auto make_space = [&]() {
@@ -788,8 +785,7 @@ at::Tensor dispatch_matmul_gemv(
     const TuneConfig& config = device->tuner->select(ShaderKey{kernel, dtype}, matmul_tune_key(ops, M, N, K, B), make_space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); });
     if (config.empty()) return {};
-    for (int64_t b0 = 0; b0 < B; b0 += max_batch)
-    {
+    for (int64_t b0 = 0; b0 < B; b0 += max_batch) {
         TuneDispatch d = make_dispatch(config, b0, std::min(max_batch, B - b0));
         dispatch_tuned_shader(device, d, tuned_ns(config, d));
     }

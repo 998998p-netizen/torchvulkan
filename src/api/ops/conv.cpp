@@ -637,7 +637,7 @@ struct WinogradTiles {
     int32_t pad_w;
     uint32_t out_height = 0;
     uint32_t out_width = 0;
-    uint32_t tile_base = 0;  // a chunk's first tile; `tiles` then counts the chunk's tiles
+    uint32_t tile_base = 0; // a chunk's first tile; `tiles` then counts the chunk's tiles
 };
 
 template <typename Push>

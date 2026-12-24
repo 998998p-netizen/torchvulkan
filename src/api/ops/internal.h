@@ -47,8 +47,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> batch_norm_backwar
     std::array<bool, 3> output_mask);
 // a three-pass group norm; nullopt where it doesn't apply (then the decomposition runs)
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> group_norm_shader(
-    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, int64_t n, int64_t c, int64_t hw,
-    int64_t group, double eps);
+    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, int64_t n, int64_t c, int64_t hw, int64_t group, double eps);
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_shader(
     const at::Tensor& input, size_t normalized_dims, const at::Tensor& weight, const at::Tensor& bias, double eps);
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_backward_shader(
