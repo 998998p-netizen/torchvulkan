@@ -713,11 +713,15 @@ at::Tensor dispatch_matmul_gemv(
     if (M == 0 || M > gemv_max_m() || N == 0 || K == 0 || B == 0) return {};
 
     c10::ScalarType dtype = self_.scalar_type();
-    if (dtype != at::kHalf && dtype != at::kFloat) return {};
-    if (device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return {};
+    const bool bf16 = dtype == at::kBFloat16;
+    if (dtype != at::kHalf && dtype != at::kFloat && !bf16) return {};
+    // the bfloat16 kernel works on the bits, so it serves devices without native bfloat16 too
+    if (!bf16 && device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return {};
+    if (bf16 && !device->support_int16) return {};
     if (dtype == at::kHalf && (!device->support_float16 || !device->support_int16)) return {};
     bool valve = dtype == at::kHalf && device->support_dot2_f16_f32;
-    torchvulkan::Kernel kernel = valve ? torchvulkan::Kernel::MATMUL_GEMV_VALVE : torchvulkan::Kernel::MATMUL_GEMV;
+    torchvulkan::Kernel kernel = bf16 ? torchvulkan::Kernel::MATMUL_GEMV_BF16
+        : valve ? torchvulkan::Kernel::MATMUL_GEMV_VALVE : torchvulkan::Kernel::MATMUL_GEMV;
     if (!can_dispatch(device, kernel, dtype)) return {};
 
     const uint32_t elems = 16 / static_cast<uint32_t>(c10::elementSize(dtype));

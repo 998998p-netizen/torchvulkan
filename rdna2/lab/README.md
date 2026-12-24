@@ -44,8 +44,8 @@ goes, not absolute speed.
 Correctness sweep and timing for the few-row matmul (GEMV) kernel, outside ComfyUI:
 
 ```
-python gemv_check.py check            # 614 cases (shapes, layouts, bias, addmm/bmm, misaligned, odd sizes) vs float64
-python gemv_check.py time [--iters N] # language-model decode shapes, float16/float32, both weight layouts
+python gemv_check.py check            # every case (shapes, layouts, bias, addmm/bmm, misaligned, odd sizes) vs float64
+python gemv_check.py time [--iters N] # language-model decode shapes, both weight layouts; --dtypes f16,bf16,f32
 ```
 
 Run once with `TORCHVULKAN_GEMV=0` (the older kernels) and once without, and compare.
