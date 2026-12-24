@@ -16,6 +16,7 @@ public struct ScatterPushConstants
     public uint64_t keys;
     public uint64_t order;
     public uint64_t count;
+    public uint64_t inner;  // each key addresses a row of this many contiguous elements (1: single elements)
 }
 
 T combine<T : ITorchVulkan>(T acc, T v)
@@ -42,10 +43,16 @@ T identity<T : ITorchVulkan>()
     }
 }
 
+// One thread per element: key i of the sorted keys, element e of its row. Neighbouring threads take neighbouring
+// elements of one row, so a row's loads and stores are contiguous.
 public void scatterKernel<T : ITorchVulkan>(uint3 gi, ScatterPushConstants pcs)
 {
-    uint64_t i = uint64_t(flat_thread(gi, WG_x));
-    if (i >= pcs.count) return;
+    uint t = flat_thread(gi, WG_x);
+    if (uint64_t(t) >= pcs.count * pcs.inner) return;
+    uint inner = uint(pcs.inner);
+    uint i32 = t / inner;
+    uint64_t i = uint64_t(i32);
+    uint64_t e = uint64_t(t - i32 * inner);
 
     int64_t* keys = (int64_t*)pcs.keys;
     int64_t* order = (int64_t*)pcs.order;
@@ -53,29 +60,30 @@ public void scatterKernel<T : ITorchVulkan>(uint3 gi, ScatterPushConstants pcs)
     int64_t key = keys[i];
     if (MODE == 0)
     {
-        if (key >= 0) T.store(pcs.out, key, T.load(pcs.src, i));
+        if (key >= 0) T.store(pcs.out, uint64_t(key) * inner + e, T.load(pcs.src, i * inner + e));
         return;
     }
 
     if (i > 0 && keys[i - 1] == key) return;
 
+    uint64_t at = uint64_t(key) * inner + e;
     T acc = identity<T>();
     uint64_t n = 0;
     uint64_t j = i;
     if (INCLUDE_SELF != 0)
     {
-        acc = T.load(pcs.self, key);
+        acc = T.load(pcs.self, at);
         n = 1;
     }
     else if (MODE != 6)
     {
-        acc = T.load(pcs.src, order[j]);
+        acc = T.load(pcs.src, uint64_t(order[j]) * inner + e);
         n = 1;
         j++;
     }
     for (; j < pcs.count && keys[j] == key; j++)
     {
-        acc = (combine<T>(acc, T.load(pcs.src, order[j])));
+        acc = (combine<T>(acc, T.load(pcs.src, uint64_t(order[j]) * inner + e)));
         n++;
     }
 
@@ -84,7 +92,7 @@ public void scatterKernel<T : ITorchVulkan>(uint3 gi, ScatterPushConstants pcs)
         T divisor = castValue<uint64_t, T>(n);
         acc = ((INTEGRAL != 0) ? T.ext_floor_divide(acc, divisor) : T.ext_div(acc, divisor));
     }
-    T.store(pcs.out, key, acc);
+    T.store(pcs.out, at, acc);
 }
 
 [shader("compute")]
