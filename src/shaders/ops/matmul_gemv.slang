@@ -14,7 +14,7 @@ import helpers.dot2;
 // B N-major (a contiguous [K, N] weight): each thread loads 16 bytes of one K row (8 halves or 4 floats along N);
 //   GV_CHUNKS threads cover one workgroup's columns and the other 256 / GV_CHUNKS slices of threads walk K. The slices'
 //   sums are added up in shared memory.
-// GV_ELEMS is 8 for float16 and 4 for float32: the elements in 16 bytes. The host checks that every row the kernel
+// GV_ELEMS is 8 for float16 and bfloat16 and 4 for float32: the elements in 16 bytes. The host checks that every row the kernel
 // loads 16 bytes from is 16-byte aligned, and that K (and N, for an N-major B) is a multiple of GV_ELEMS.
 
 [[vk::constant_id(9)]] const uint GV_ROWS = 1;   // M
@@ -51,6 +51,39 @@ struct GemvPushConstants
     float beta;
 }
 
+// how the 16-bit elements (GV_ELEMS == 8) are read and written: float16 or bfloat16
+interface IGemvHalf
+{
+    static float2 pair(uint word);
+    static float load(uint64_t address, uint offset);
+    static void store(uint64_t address, uint offset, float value);
+}
+
+struct GemvF16 : IGemvHalf
+{
+    static float2 pair(uint word) { return float2(bit_cast<half2>(word)); }
+    static float load(uint64_t address, uint offset) { return float(((half*)address)[offset]); }
+    static void store(uint64_t address, uint offset, float value) { ((half*)address)[offset] = half(value); }
+}
+
+// bfloat16 as the upper half of a float32's bits, so it needs neither native bfloat16 nor float16, only 16-bit integers
+struct GemvBf16 : IGemvHalf
+{
+    static float2 pair(uint word) { return float2(asfloat(word << 16), asfloat(word & 0xFFFF0000u)); }
+    static float load(uint64_t address, uint offset) { return BFloat16Codec.decode(uint(((uint16_t*)address)[offset])); }
+    static void store(uint64_t address, uint offset, float value) { ((uint16_t*)address)[offset] = uint16_t(BFloat16Codec.encode(value)); }
+}
+
+struct Dot2Bf16 : IDot2
+{
+    static float acc(uint a, uint b, float c)
+    {
+        float2 fa = GemvBf16.pair(a);
+        float2 fb = GemvBf16.pair(b);
+        return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
+    }
+}
+
 uint4 load16(uint64_t address, uint offset, uint element_bytes)
 {
     return loadAligned<16>((uint4*)(address + uint64_t(offset) * element_bytes));
@@ -75,33 +108,33 @@ float dotRun<D : IDot2>(uint4 w, uint4 x, float acc)
     return fma(fw.w, fx.w, acc);
 }
 
-float unpackRun(uint4 w, int i)
+float unpackRun<H : IGemvHalf>(uint4 w, int i)
 {
     if (GV_ELEMS == 8)
     {
         uint word = i < 2 ? w.x : i < 4 ? w.y : i < 6 ? w.z : w.w;
-        float2 pair = float2(bit_cast<half2>(word));
+        float2 pair = H.pair(word);
         return (i % 2) == 0 ? pair.x : pair.y;
     }
     uint word = i == 0 ? w.x : i == 1 ? w.y : i == 2 ? w.z : w.w;
     return asfloat(word);
 }
 
-float loadElem(uint64_t address, uint offset)
+float loadElem<H : IGemvHalf>(uint64_t address, uint offset)
 {
-    if (GV_ELEMS == 8) return float(((half*)address)[offset]);
+    if (GV_ELEMS == 8) return H.load(address, offset);
     return ((float*)address)[offset];
 }
 
-void storeElem(uint64_t address, uint offset, float value)
+void storeElem<H : IGemvHalf>(uint64_t address, uint offset, float value)
 {
-    if (GV_ELEMS == 8) ((half*)address)[offset] = half(value);
+    if (GV_ELEMS == 8) H.store(address, offset, value);
     else ((float*)address)[offset] = value;
 }
 
-float loadA(GemvPushConstants pcs, uint batch, uint m, uint k)
+float loadA<H : IGemvHalf>(GemvPushConstants pcs, uint batch, uint m, uint k)
 {
-    return loadElem(pcs.tensor_a, batch * pcs.strides_A.batch + m * pcs.strides_A.row + k);
+    return loadElem<H>(pcs.tensor_a, batch * pcs.strides_A.batch + m * pcs.strides_A.row + k);
 }
 
 // gvOut[m * columns + c] := row m, column n_first + c of the product, for this workgroup's columns
@@ -159,7 +192,7 @@ void gemvKMajor<D : IDot2>(uint t, uint batch, uint n_first, GemvPushConstants p
     }
 }
 
-void gemvNMajor(uint t, uint batch, uint n_first, GemvPushConstants pcs)
+void gemvNMajor<H : IGemvHalf>(uint t, uint batch, uint n_first, GemvPushConstants pcs)
 {
     uint chunk = t % GV_CHUNKS;
     uint slice = t / GV_CHUNKS;
@@ -180,12 +213,12 @@ void gemvNMajor(uint t, uint batch, uint n_first, GemvPushConstants pcs)
     {
         uint4 w = load16(pcs.tensor_b, b_base + k * pcs.strides_B.row, bytes);
         float wv[8];
-        [ForceUnroll] for (int i = 0; i < 8; i++) wv[i] = i < GV_ELEMS ? unpackRun(w, i) : 0.0;
+        [ForceUnroll] for (int i = 0; i < 8; i++) wv[i] = i < GV_ELEMS ? unpackRun<H>(w, i) : 0.0;
         [ForceUnroll] for (int m = 0; m < GV_MAX_ROWS; m++)
         {
             if (m < GV_ROWS)
             {
-                float xv = loadA(pcs, batch, m, k);
+                float xv = loadA<H>(pcs, batch, m, k);
                 [ForceUnroll] for (int i = 0; i < 8; i++)
                 {
                     if (i < GV_ELEMS) acc[i][m] = fma(wv[i], xv, acc[i][m]);
@@ -228,13 +261,13 @@ void gemvNMajor(uint t, uint batch, uint n_first, GemvPushConstants pcs)
     }
 }
 
-void gemv<T : ITorchVulkan, D : IDot2>(uint t, uint3 wg, GemvPushConstants pcs)
+void gemv<D : IDot2, H : IGemvHalf>(uint t, uint3 wg, GemvPushConstants pcs)
 {
     uint batch = wg.z;
     uint columns = B_KMAJOR == 1 ? (GV_THREADS / GV_LANES) * GV_COLS : GV_CHUNKS * GV_ELEMS;
     uint n_first = wg.x * columns;
     if (B_KMAJOR == 1) gemvKMajor<D>(t, batch, n_first, pcs);
-    else gemvNMajor(t, batch, n_first, pcs);
+    else gemvNMajor<H>(t, batch, n_first, pcs);
     GroupMemoryBarrierWithGroupSync();
 
     for (uint o = t; o < columns * GV_ROWS; o += GV_THREADS)
@@ -246,9 +279,9 @@ void gemv<T : ITorchVulkan, D : IDot2>(uint t, uint3 wg, GemvPushConstants pcs)
         if (HAS_BIAS == 1)
         {
             uint b = batch * pcs.strides_bias.batch + m * pcs.strides_bias.row + n * pcs.strides_bias.col;
-            value += loadElem(pcs.tensor_bias, b) * pcs.beta;
+            value += loadElem<H>(pcs.tensor_bias, b) * pcs.beta;
         }
-        storeElem(pcs.tensor_out, batch * pcs.strides_C.batch + m * pcs.strides_C.row + n * pcs.strides_C.col, Activation<float>.eval(value));
+        storeElem<H>(pcs.tensor_out, batch * pcs.strides_C.batch + m * pcs.strides_C.row + n * pcs.strides_C.col, Activation<float>.eval(value));
     }
 }
 
@@ -259,7 +292,7 @@ void matmul_gemv_main<T : ITorchVulkan>(
     uint3 wg : SV_GroupID,
     uniform GemvPushConstants pcs)
 {
-    gemv<T, Dot2Plain>(li.x, wg, pcs);
+    gemv<Dot2Plain, GemvF16>(li.x, wg, pcs);
 }
 
 // float16 only, where VK_VALVE_shader_mixed_float_dot_product is exposed
@@ -270,5 +303,16 @@ void matmul_gemv_valve_main<T : ITorchVulkan>(
     uint3 wg : SV_GroupID,
     uniform GemvPushConstants pcs)
 {
-    gemv<T, Dot2Valve>(li.x, wg, pcs);
+    gemv<Dot2Valve, GemvF16>(li.x, wg, pcs);
+}
+
+// bfloat16, native or emulated
+[shader("compute")]
+[numthreads(WG_x, 1, 1)]
+void matmul_gemv_bf16_main<T : ITorchVulkan>(
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform GemvPushConstants pcs)
+{
+    gemv<Dot2Bf16, GemvBf16>(li.x, wg, pcs);
 }

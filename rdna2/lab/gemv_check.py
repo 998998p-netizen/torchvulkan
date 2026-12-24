@@ -1,7 +1,9 @@
 """Correctness sweep and timing for the lab GEMV kernel (torchvulkan lab/gemv: matmuls with M <= 8).
 
     python gemv_check.py check            # every case vs a CPU float64 reference; prints failures and a summary
-    python gemv_check.py time [--iters N] # decode shapes (Qwen3-4B, YuE2 3B), fp16 and fp32, both weight layouts
+    python gemv_check.py time [--iters N] # decode shapes (Qwen3-4B, YuE2 3B), both weight layouts
+    --dtypes f16,bf16,f32                 # the default is all three
+    --shard 0/3                           # check: every third case from the first (lavapipe is slow in fp16)
 
 Run once with TORCHVULKAN_GEMV=0 (old kernels) and once without, and compare.
 Small tensors only (< 300 MB). Syncs after every op: an unsynced loop can pack work into one long submission and
@@ -17,7 +19,12 @@ import torchvulkan
 
 DEV = "vulkan"
 sync = torchvulkan.synchronize
-TOL = {torch.float16: 3e-3, torch.float32: 2e-5}
+TOL = {torch.float16: 3e-3, torch.bfloat16: 4e-3, torch.float32: 2e-5}
+NAMES = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
+DTYPES = [NAMES[n] for n in (sys.argv[sys.argv.index("--dtypes") + 1] if "--dtypes" in sys.argv else "f16,bf16,f32").split(",")]
+
+
+SHARD, SHARDS = map(int, sys.argv[sys.argv.index("--shard") + 1].split("/")) if "--shard" in sys.argv else (0, 1)
 
 
 def err(out, ref):
@@ -104,11 +111,35 @@ def cases():
     yield "odd n=4097 m=2 kmajor", linear(2, 512, 4097, False, "kmajor")
 
 
+def special_values(dt):
+    """inf, NaN, overflow, signed zero and rounding ties through a one-hot row: the exact values the CPU gives, both layouts"""
+    fi = torch.finfo(dt)
+    one = 1.0 + fi.eps  # one ulp above 1; its products with 1 + eps and 1 + 3 eps need rounding
+    vals = torch.tensor([float("inf"), -float("inf"), float("nan"), fi.max, -fi.max, 0.0, -0.0, 1.0, one, 1 + 3 * fi.eps, -one, 0.1, fi.tiny, 3e-3, 7.0, 1e4])
+    bad = 0
+    for layout, scale, m in itertools.product(("kmajor", "nmajor"), (1.0, one, 1 + 3 * fi.eps, 2.0), (1, 2)):
+        w = torch.zeros(16, 8, dtype=dt)
+        w[:, 3] = vals.to(dt)
+        x = torch.zeros(m, 8, dtype=dt)
+        x[:, 3] = scale
+        wd = w.to(DEV)
+        if layout == "nmajor":
+            wd = wd.t().contiguous().t()
+        out = F.linear(x.to(DEV), wd).cpu()
+        ref = (x.double()[:, 3:4] * w.double()[:, 3]).float().to(dt)  # 16-bit products are exact in float32
+        if not torch.allclose(out, ref, rtol=0 if dt != torch.float32 else 1e-7, atol=0, equal_nan=True):
+            bad += 1
+            print(f"FAIL special values {dt} {layout} scale={scale} m={m}:\n  got {out[0].tolist()}\n  ref {ref[0].tolist()}")
+    return bad
+
+
 def check():
     torch.manual_seed(0)
     worst, fails, total = {}, 0, 0
-    for name, run in cases():
-        for dt in (torch.float16, torch.float32):
+    for i, (name, run) in enumerate(cases()):
+        if i % SHARDS != SHARD:
+            continue
+        for dt in DTYPES:
             out, ref = run(dt)
             sync()
             e = err(out, ref)
@@ -118,6 +149,9 @@ def check():
             if bad:
                 fails += 1
                 print(f"FAIL {name} {dt}: rel err {e:.3g} shape {tuple(out.shape)} vs {tuple(ref.shape)}")
+    for dt in DTYPES:
+        bad = special_values(dt)
+        fails, total = fails + bad, total + 16
     print(f"gemv={os.environ.get('TORCHVULKAN_GEMV', 'on')}: {total - fails}/{total} ok; worst rel err " +
           ", ".join(f"{str(d).split('.')[-1]} {e:.3g}" for d, e in worst.items()))
     return fails == 0
@@ -140,7 +174,7 @@ def timing(iters):
     for m in (1, 2, 4, 8):
         for name, (n, k) in SHAPES.items():
             row = [f"M={m} {name:24s}"]
-            for dt, layout in [(torch.float16, "kmajor"), (torch.float16, "nmajor"), (torch.float32, "kmajor")]:
+            for dt, layout in [(d, l) for d in DTYPES for l in ("kmajor", "nmajor") if d != torch.float32 or l == "kmajor"]:
                 x = torch.randn(m, k, device=DEV, dtype=dt)
                 wd = (torch.randn(n, k, dtype=dt) * k ** -0.5).to(DEV)
                 if layout == "nmajor":
