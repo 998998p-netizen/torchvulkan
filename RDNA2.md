@@ -149,7 +149,9 @@ On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% 
 
 ## MOSS-Image (text and layouts)
 
-MOSS-Image is a 5B image model that is good at rendering text and at following a layout of boxes. ComfyUI allows only bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32. [`rdna2/comfyui_nodes/moss_image_fp16.py`](rdna2/comfyui_nodes/moss_image_fp16.py) lets it compute in fp16. Unlike MiniMax H3, plain fp16 gave clean images in every run here, so nothing is scaled (its value ranges weren't measured). Copy it into `custom_nodes`; it needs no workflow change, and `MOSS_IMAGE_FP16=off` turns it off.
+MOSS-Image is a 5B image model that is good at rendering text and at following a layout of boxes. ComfyUI allows only bf16 or fp32 for it, and RDNA2 has no bf16, so it computes in fp32. [`rdna2/comfyui_nodes/moss_image_fp16.py`](rdna2/comfyui_nodes/moss_image_fp16.py) lets it compute in fp16. Copy it into `custom_nodes`; it needs no workflow change, and `MOSS_IMAGE_FP16=off` turns it off.
+
+**Update the node if you copied it before 2026-12-24.** The first version let the model run in plain fp16, which gave clean images here but had almost no headroom: the model's running total (the residual stream) reached 61,280 at 1024², 61,952 at 1536² and 64,576 at 2048² with a 4-step LoRA, and past 65,504 an fp16 value becomes infinite and breaks the image. The node now keeps that total at a quarter of its size, which the model's own normalisation cancels out, so the peak is 16,144. It costs no time (4.43 s/step at 1024² and 8 steps either way, 11.7 in fp32), and the images are 42 dB from fp32's. The problem was found by kijai and measured by mr-september on ComfyUI [#17522](https://github.com/Comfy-Org/ComfyUI/pull/17522); KornienkoDev's [#17684](https://github.com/Comfy-Org/ComfyUI/pull/17684) clamps the total instead, and [ANEMLL](https://github.com/Anemll/Anemll/blob/main/docs/GEMMA3_FP16_SCALING.md) scales Gemma 3 the same way.
 
 ComfyUI's text-to-image template (1024², 25 steps, CFG 2.5), Comfy-Org's int8 files, the node on both backends, Mesa 26.3.2:
 
