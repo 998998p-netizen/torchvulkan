@@ -145,7 +145,7 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
         .B_SOURCE = b_source,
         .IS_BOOL = dtype == at::kBool,
         .INT_DIV = int_div,
-        .INNER_VEC = inner_vec,
+        .INNER_VEC = inner_vec ? 1u | (a_arg > 0 && iter.strides(a_arg)[0] != 0 ? 2u : 0u) | (b_arg > 0 && iter.strides(b_arg)[0] != 0 ? 4u : 0u) : 0u,
     };
 
     at::Scalar a_scalar = a_source == OperandSource::SCALAR ? iter.tensor(1).item() : at::Scalar(0);
