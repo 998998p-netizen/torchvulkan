@@ -655,6 +655,17 @@ def test_subnormals_are_kept():
             assert torch.equal(op(x.to("vulkan")).cpu(), op(x)), f"{dtype} op {i}"
 
 
+def test_float16_matmul_with_rows_a_multiple_of_1_kb_apart():
+    # there the packed dot product matmul starts its workgroups at different places along K and wraps around: each K
+    # must still be summed once, whether or not K fills its last tile
+    torch.manual_seed(0)
+    for k, row in ((512, 512), (1000, 1024), (2048, 2048), (2060, 2560)):
+        a, b = torch.randn(130, row).half(), torch.randn(300, row).half()
+        expected = a[:, :k].float() @ b[:, :k].float().T
+        actual = torch.nn.functional.linear(a.to("vulkan")[:, :k], b.to("vulkan")[:, :k]).cpu().float()
+        assert (actual - expected).abs().max() <= 2**-9 * expected.abs().max(), (k, row)
+
+
 def test_atan_and_atan2_accuracy():
     """Vulkan allows the built-in atan and atan2 an error of 4096 ulp, and leaves the signs of zeros and tiny or huge inputs to the driver"""
     generator = torch.Generator().manual_seed(0)

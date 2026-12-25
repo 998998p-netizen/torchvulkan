@@ -284,6 +284,10 @@ TuneDispatch matmul_simd_dispatch(
         // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
         // grid does to the caches.
         uint32_t group_m = uint64_t(K) * N * c10::elementSize(result_dtype) >= (uint64_t(32) << 20) ? 8 : 1;
+        // K-major rows a multiple of 1 KB (512 halves) apart: see DOT2_STAGGER. Other spacings gain nothing (measured on
+        // an RX 6900 XT, and what AMD's Navi 21 tuning picks), so they keep one summation order.
+        uint32_t row_a = a_mmajor ? 0 : strides_a[1], row_b = b_kmajor ? strides_b[2] : 0;
+        uint32_t stagger = K > 0 && ((row_a > 0 && row_a % 512 == 0) || (row_b > 0 && row_b % 512 == 0));
         ShaderKey key{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
         kernels::MatmulDot2::Spec spec{
             .WG_x = MATMUL_DOT2_WG_X,
@@ -296,6 +300,7 @@ TuneDispatch matmul_simd_dispatch(
             .VEC_LOADS = matmul_dot2_vec_loads(ops, b0),
             .A_MMAJOR = a_mmajor,
             .DOT2_GROUP_M = group_m,
+            .DOT2_STAGGER = stagger,
         };
         kernels::MatmulDot2::Push push{
             .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),

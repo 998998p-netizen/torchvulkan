@@ -65,6 +65,9 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 // A is M-major (a transposed A, as in a weight gradient grad_out^T @ x): loaded like an N-major B
 [[vk::constant_id(10)]] const uint A_MMAJOR = 0;
 [[vk::constant_id(11)]] const uint DOT2_GROUP_M = 1;
+// workgroups start at one of 16 places along K, 256 bytes apart, and wrap around (Tensile's StaggerU): with K-major rows a
+// multiple of 1 KB apart a K column sits on 1 to 4 memory channels, and workgroups that all start at 0 queue on them together
+[[vk::constant_id(12)]] const uint DOT2_STAGGER = 0;
 
 static const int D2_TILE_N = 128;
 static const int D2_TILE_K = 32;
@@ -343,20 +346,22 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
     uint full_tiles = interior ? K / D2_TILE_K : 0;
     ld.setupFast();
 
-    if (full_tiles > 0) ld.fetchFast(0);
-    else ld.fetch(0);
+    uint tiles = (K + D2_TILE_K - 1) / D2_TILE_K;
+    uint tile = DOT2_STAGGER == 1 ? (id % 16) * (128 / D2_TILE_K) % tiles : 0;
+    if (tile < full_tiles) ld.fetchFast(tile);
+    else ld.fetch(tile * D2_TILE_K);
     ld.stash();
     GroupMemoryBarrierWithGroupSync();
 
-    uint tile = 0;
-    for (uint k0 = 0; k0 < K; k0 += D2_TILE_K)
+    for (uint done = 1; done <= tiles; done++)
     {
-        bool more = k0 + D2_TILE_K < K;
+        bool more = done < tiles;
         tile++;
+        if (DOT2_STAGGER == 1 && tile == tiles) tile = 0;
         if (more)
         {
             if (tile < full_tiles) ld.fetchFast(tile);
-            else ld.fetch(k0 + D2_TILE_K);
+            else ld.fetch(tile * D2_TILE_K);
         }
 
         // a real loop, not unrolled: unrolled, LLPC (AMD_ENABLE_LLPC=1) hoisted all 8 pairs' shared-memory reads ahead
