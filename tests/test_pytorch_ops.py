@@ -687,6 +687,48 @@ def test_atan_and_atan2_accuracy():
         assert torch.equal(actual.signbit()[numbers], expected.signbit()[numbers]), dtype
 
 
+def test_dequantize_int8_hadamard_is_exact():
+    """ConvRot weights: each group of 16, 64 or 256 int8 codes is rotated by a regular Hadamard matrix. The rotated sums are
+    integers, so the CPU gets them exactly and only the scaling and the output dtype round"""
+    generator = torch.Generator().manual_seed(0)
+    h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]])
+    hadamard = {4: h4}
+    for group in (16, 64, 256):
+        hadamard[group] = torch.kron(hadamard[group // 4], h4)
+        h = hadamard[group]
+        for rows, groups in ((1, 1), (7, 3), (33, 20)):  # one partly filled workgroup, and several
+            codes = torch.randint(-128, 128, (rows, groups * group), dtype=torch.int8, generator=generator)
+            codes[0, :group] = torch.where(h[1] > 0, 127, -128)  # the largest sum a group can reach
+            sums = (codes.long().view(rows, -1, group) @ h).view(rows, -1).float()
+            per_row = torch.rand(rows, 1, generator=generator) * 1e-3 + 1e-6
+            for scale in (per_row, per_row[:1], per_row[0, 0]):
+                for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                    actual = torch.ops.torchvulkan.dequantize_int8_hadamard(codes.to("vulkan"), scale.to("vulkan"), group, dtype)
+                    assert actual.dtype == dtype
+                    expected = (sums * (scale / group**0.5)).to(dtype)
+                    assert torch.equal(actual.cpu(), expected), f"group {group}, {rows} x {groups}, scale {tuple(scale.shape)}, {dtype}"
+
+    # views: a slice that starts inside the buffer, with gaps between its rows, and a transposed one
+    codes = torch.randint(-128, 128, (64, 64), dtype=torch.int8, generator=generator)
+    scale = torch.rand(64, 1, generator=generator)
+    on_device = codes.to("vulkan")
+    for view in (lambda x: x[:, 16:48], lambda x: x.t()):
+        expected = ((view(codes).long().view(64, -1, 16) @ hadamard[16]).view(64, -1).float() * (scale / 4)).half()
+        assert torch.equal(torch.ops.torchvulkan.dequantize_int8_hadamard(view(on_device), scale.to("vulkan"), 16, torch.float16).cpu(), expected)
+
+
+def test_dequantize_int8_hadamard_checks_its_arguments():
+    dequantize = torch.ops.torchvulkan.dequantize_int8_hadamard
+    codes = torch.zeros(4, 512, dtype=torch.int8, device="vulkan")
+    scale = torch.ones(4, 1, device="vulkan")
+    for args in ((codes.float(), scale, 256, torch.float16), (codes[0], scale, 256, torch.float16), (codes, scale[:3], 256, torch.float16),
+                 (codes, scale, 128, torch.float16), (codes[:, :300], scale, 256, torch.float16), (codes, scale, 256, torch.int32),
+                 (codes, scale.cpu(), 256, torch.float16)):
+        with pytest.raises(RuntimeError, match="dequantize_int8_hadamard"):
+            dequantize(*args)
+    assert dequantize(codes[:0], scale[:0], 256, torch.float16).shape == (0, 512)
+
+
 class TestVulkanMemory(TestCase):
     def test_empty_cache_returns_memory_beside_live_tensors(self):
         # VMA returns a memory block to the driver only once everything in it is freed, so buffers freed between live

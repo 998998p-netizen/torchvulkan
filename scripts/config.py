@@ -286,6 +286,9 @@ KERNELS = [
     Kernel('cast', 'ops/cast.slang', [
         Entry('cast_main', [], ('vec',), pairs=CAST_PAIRS),
     ]),
+    Kernel('dequantize_hadamard', 'ops/dequantize_hadamard.slang', [
+        Entry('dequantize_hadamard_main', [I8, I8_EMULATED], dtypes2=[F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
     Kernel('matmul_simd', 'ops/matmul_simd.slang', [
         Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
     ]),
