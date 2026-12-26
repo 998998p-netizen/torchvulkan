@@ -1,6 +1,7 @@
 module dequantize_hadamard;
 
 __exported import core.dtype;
+__exported import helpers.word_io;
 import core.indexing;
 
 // int8 codes [N, K] of a weight that was rotated before it was quantized ("ConvRot") -> the weight:
@@ -50,7 +51,7 @@ void hadamard16(inout int v[CODES], bool both)
 
 [shader("compute")]
 [numthreads(THREADS, 1, 1)]
-void dequantize_hadamard_main<Src : ITorchVulkan, Dst : ITorchVulkan>(
+void dequantize_hadamard_main<Dst : IFloatBits>(
     uint3 li : SV_GroupThreadID,
     uint3 wg : SV_GroupID,
     uniform DequantizeHadamardPushConstants pcs)
@@ -63,7 +64,8 @@ void dequantize_hadamard_main<Src : ITorchVulkan, Dst : ITorchVulkan>(
     [ForceUnroll] for (uint k = 0; k < CODES; k++) v[k] = 0;
     if (inside)
     {
-        [ForceUnroll] for (uint k = 0; k < CODES; k++) v[k] = castValue<Src, int32_t>(Src.load(pcs.codes, uint64_t(first) + k));
+        uint4 codes = load16(pcs.codes + first);
+        [ForceUnroll] for (uint k = 0; k < CODES; k++) v[k] = int(byteOf(codes, k) << 24) >> 24;
     }
 
     hadamard16(v, true);
@@ -88,11 +90,7 @@ void dequantize_hadamard_main<Src : ITorchVulkan, Dst : ITorchVulkan>(
     if (!inside) return;
     float scale = ((float*)pcs.scale)[SCALE_PER_ROW != 0 ? first / pcs.columns : 0];
     scale *= GROUP == 256 ? 1.0f / 16 : (GROUP == 64 ? 1.0f / 8 : 1.0f / 4);
-    // an emulated dtype's storeVec takes up to four 16-bit values
-    [ForceUnroll] for (uint k = 0; k < CODES; k += 4)
-    {
-        Dst values[4];
-        [ForceUnroll] for (uint i = 0; i < 4; i++) values[i] = castValue<float, Dst>(float(v[k + i]) * scale);
-        Dst.storeVec<4>(pcs.out, uint64_t(first) + k, values, 4);
-    }
+    float values[CODES];
+    [ForceUnroll] for (uint k = 0; k < CODES; k++) values[k] = float(v[k]) * scale;
+    storeFloats16<Dst>(pcs.out, first, values);
 }

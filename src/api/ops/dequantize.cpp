@@ -21,8 +21,8 @@ at::Tensor dequantize_int8_hadamard(const at::Tensor& codes, const at::Tensor& s
         "dequantize_int8_hadamard: expected one scale or one per row (", rows, "), but got ", scale.scalar_type(), " ", scale.sizes());
 
     DeviceContext* device = get_device_context(codes);
-    TORCH_CHECK(at::isFloatingType(dtype) && can_dispatch(device, torchvulkan::Kernel::DEQUANTIZE_HADAMARD, at::kChar, dtype),
-        "dequantize_int8_hadamard: can't write ", dtype);
+    TORCH_CHECK(
+        at::isFloatingType(dtype) && can_dispatch(device, torchvulkan::Kernel::DEQUANTIZE_HADAMARD, dtype), "dequantize_int8_hadamard: can't write ", dtype);
 
     at::Tensor src = codes.contiguous();
     at::Tensor scales = scale.to(at::kFloat).contiguous();
@@ -43,7 +43,7 @@ at::Tensor dequantize_int8_hadamard(const at::Tensor& codes, const at::Tensor& s
         .numel = static_cast<uint32_t>(src.numel()),
         .columns = static_cast<uint32_t>(columns),
     };
-    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::DEQUANTIZE_HADAMARD, at::kChar, dtype}, device->default_subgroup_size, spec, push, io,
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::DEQUANTIZE_HADAMARD, dtype}, device->default_subgroup_size, spec, push, io,
         get_group_count(static_cast<uint64_t>(src.numel()), CODES_PER_WORKGROUP));
     return out;
 }

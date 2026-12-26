@@ -715,6 +715,11 @@ def test_dequantize_int8_hadamard_is_exact():
     for view in (lambda x: x[:, 16:48], lambda x: x.t()):
         expected = ((view(codes).long().view(64, -1, 16) @ hadamard[16]).view(64, -1).float() * (scale / 4)).half()
         assert torch.equal(torch.ops.torchvulkan.dequantize_int8_hadamard(view(on_device), scale.to("vulkan"), 16, torch.float16).cpu(), expected)
+    # rows without gaps aren't copied first, so the codes can start at any byte of a word
+    for start in range(1, 5):
+        view = lambda x: x.reshape(-1)[start:start + 48 * 64].view(48, 64)
+        expected = ((view(codes).long().view(48, -1, 16) @ hadamard[16]).view(48, -1).float() * (scale[:48] / 4)).half()
+        assert torch.equal(torch.ops.torchvulkan.dequantize_int8_hadamard(view(on_device), scale[:48].to("vulkan"), 16, torch.float16).cpu(), expected), start
 
 
 def test_dequantize_int8_hadamard_checks_its_arguments():
@@ -727,6 +732,72 @@ def test_dequantize_int8_hadamard_checks_its_arguments():
         with pytest.raises(RuntimeError, match="dequantize_int8_hadamard"):
             dequantize(*args)
     assert dequantize(codes[:0], scale[:0], 256, torch.float16).shape == (0, 512)
+
+
+def _gguf_values(blocks, name):
+    """The values of GGUF blocks (n, bytes) in float32, which rounds once: every product fits its 24 bits"""
+    half = lambda at: blocks[:, at:at + 2].contiguous().view(torch.float16).float()
+    fields = lambda at, count, bits: torch.cat([(blocks[:, at:at + count] >> shift) & (2**bits - 1) for shift in range(0, 8, bits)], 1)
+    interleaved = lambda at, count, run, bits: torch.cat([fields(at + i, run, bits) for i in range(0, count, run)], 1).float()
+    if name in ("Q4_0", "Q4_1"):
+        return half(0) * (fields(2, 16, 4).float() - 8) if name == "Q4_0" else half(0) * fields(4, 16, 4).float() + half(2)
+    if name == "Q8_0": return half(0) * blocks[:, 2:].contiguous().view(torch.int8).float()
+    if name == "Q2_K":
+        scale, low = half(80) * (blocks[:, :16] & 15).float(), half(82) * (blocks[:, :16] >> 4).float()
+        return interleaved(16, 64, 32, 2) * scale.repeat_interleave(16, 1) - low.repeat_interleave(16, 1)
+    if name == "Q6_K":
+        codes = interleaved(0, 128, 64, 4) + 16 * interleaved(128, 64, 32, 2) - 32
+        return codes * (half(208) * blocks[:, 192:208].contiguous().view(torch.int8).float()).repeat_interleave(16, 1)
+    a, b, high = blocks[:, 4:8], blocks[:, 8:12], blocks[:, 12:16]  # eight 6-bit scales and eight 6-bit minimums
+    scale = half(0) * torch.cat([a & 63, (high & 15) | ((a >> 2) & 48)], 1).float()
+    low = half(2) * torch.cat([b & 63, (high >> 4) | ((b >> 2) & 48)], 1).float()
+    codes = interleaved(16, 128, 32, 4) if name == "Q4_K" else interleaved(48, 128, 32, 4) + 16 * interleaved(16, 32, 32, 1)
+    return codes * scale.repeat_interleave(32, 1) - low.repeat_interleave(32, 1)
+
+
+# name: (ggml type, values and bytes per block, where its float16 scales are)
+GGUF_FORMATS = {"Q4_0": (2, 32, 18, (0,)), "Q4_1": (3, 32, 20, (0, 2)), "Q8_0": (8, 32, 34, (0,)), "Q2_K": (10, 256, 84, (80, 82)),
+                "Q4_K": (12, 256, 144, (0, 2)), "Q5_K": (13, 256, 176, (0, 2)), "Q6_K": (14, 256, 210, (208,))}
+
+
+@pytest.mark.parametrize("name", GGUF_FORMATS)
+def test_dequantize_gguf_is_exact(name):
+    type_id, values, size, scales = GGUF_FORMATS[name]
+    generator = torch.Generator().manual_seed(0)
+    dequantize = torch.ops.torchvulkan.dequantize_gguf
+
+    def random_blocks(rows, per_row):
+        blocks = torch.randint(0, 256, (rows * per_row, size), dtype=torch.uint8, generator=generator)
+        for at in scales:  # from 6e-8 to 1e-2: float16 subnormals too, which real files are full of
+            scale = 10 ** (torch.rand(rows * per_row, generator=generator) * 5.2 - 7.2) * (1 - 2 * torch.randint(0, 2, (rows * per_row,), generator=generator))
+            blocks[:, at:at + 2] = scale.half().view(-1, 1).view(torch.uint8)
+        return blocks, blocks.view(rows, per_row * size)
+
+    for rows, per_row in ((1, 1), (3, 5), (37, 9)):  # one partly filled workgroup, and several
+        blocks, packed = random_blocks(rows, per_row)
+        expected = _gguf_values(blocks, name).view(rows, per_row * values)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            actual = dequantize(packed.to("vulkan"), type_id, dtype)
+            assert actual.dtype == dtype and actual.shape == expected.shape
+            assert torch.equal(actual.cpu(), expected.to(dtype)), f"{name}, {rows} x {per_row} blocks, {dtype}"
+
+    # views: rows that start inside the buffer at every alignment, and rows with gaps between them
+    blocks, packed = random_blocks(6, 4)
+    expected = _gguf_values(blocks, name).view(6, 4 * values)
+    for shift in range(4):
+        padded = torch.cat([torch.zeros(shift, dtype=torch.uint8), packed.flatten()]).to("vulkan")
+        assert torch.equal(dequantize(padded[shift:], type_id, torch.float32).cpu(), expected.flatten()), f"{name}, {shift} bytes in"
+    assert torch.equal(dequantize(packed.to("vulkan")[1:, size:3 * size], type_id, torch.float32).cpu(), expected[1:, values:3 * values])
+
+
+def test_dequantize_gguf_checks_its_arguments():
+    dequantize = torch.ops.torchvulkan.dequantize_gguf
+    blocks = torch.zeros(4, 288, dtype=torch.uint8, device="vulkan")
+    for args in ((blocks.float(), 12, torch.float16), (blocks[:, :200], 12, torch.float16), (blocks, 99, torch.float16), (blocks, 12, torch.int32),
+                 (blocks[0, 0], 12, torch.float16)):
+        with pytest.raises(RuntimeError, match="dequantize_gguf"):
+            dequantize(*args)
+    assert dequantize(blocks[:0], 12, torch.float16).shape == (0, 512)
 
 
 class TestVulkanMemory(TestCase):
