@@ -39,6 +39,7 @@ This branch, the guide, its ComfyUI nodes, PRs #116–#119, #134, #135, #139 and
 | [subnormals kept](https://github.com/998998p-netizen/torchvulkan/commit/32c1e9e) (not submitted yet) | Claude Code (this fork) | float32 and bfloat16 subnormals (magnitudes below about 1e-38) are kept, as PyTorch keeps them, instead of being flushed to zero. bfloat16 `pow` is 12–13% slower and a few other bfloat16 functions 4–8% |
 | [subnormals sorted](https://github.com/998998p-netizen/torchvulkan/commit/bbb8e3f) (not submitted yet) | Claude Code (this fork) | `sort`, `topk`, `median` and `kthvalue` put subnormals in order instead of treating them as ties |
 | [cummax and cummin with NaN](https://github.com/998998p-netizen/torchvulkan/commit/58e5209) (not submitted yet) | Claude Code (this fork) | The index moves to each later NaN, as PyTorch's does |
+| [one-pass int8 unpacking](https://github.com/998998p-netizen/torchvulkan/commit/14d86eb) (fork only: it's a custom op, and upstream takes only PyTorch's own) | Claude Code (this fork) | ComfyUI's "int8 convrot" weights unpack in one pass instead of comfy_kitchen's four: 5.04 → 0.82 ms for a 16384 × 3072 weight. It needs `vulkan_int8_unpack.py` (ComfyUI step 3 below) |
 
 #118, #139 and #158 are included at their heads, unchanged. The other changes were carried over to upstream main 1745194 one commit each, because #151 changed how kernels are called; each commit says what the move changed, if anything. Two fixes come from a code review of the whole branch: the few-row matmul kernel doesn't pick configurations that overflow its shared memory on GPUs with 8-lane subgroups (not RDNA2), and #116's transpose kernel doesn't take broadcast copies, which it did correctly but slowly (that fix is part of #116 as merged). [`rdna2/lab/`](rdna2/lab/) has the lab nodes and scripts these results were measured with; you don't need them to use the branch.
 
@@ -112,6 +113,7 @@ pip install -r requirements.txt
 git apply .\torchvulkan\rdna2\comfyui-vulkan-device.patch
 copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_linear_fix.py custom_nodes\
 copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_rope_fix.py custom_nodes\
+copy .\torchvulkan\rdna2\comfyui_nodes\vulkan_int8_unpack.py custom_nodes\
 python main.py
 ```
 
@@ -122,6 +124,8 @@ Change the SDK path to where you installed it. The torchvulkan build takes a lon
 1. Install ComfyUI's requirements into the same venv: `pip install -r requirements.txt`. torch and torchvision are already satisfied by the CPU builds above.
 2. Register the vulkan device. [ComfyUI PR #17681](https://github.com/Comfy-Org/ComfyUI/pull/17681) by softcookiepp would add this to ComfyUI itself; until it's merged, from your ComfyUI folder, `git apply /path/to/torchvulkan/rdna2/comfyui-vulkan-device.patch`. It is ~45 lines in `comfy/model_management.py` and applies to ComfyUI master as of 2026-12-03.
 3. Copy `rdna2/comfyui_nodes/vulkan_linear_fix.py` and `rdna2/comfyui_nodes/vulkan_rope_fix.py` into `ComfyUI/custom_nodes/`. The first works around a slow `F.linear` path that is still open upstream (Anima: 1.7 → 1.45 s/step; images are pixel-identical with and without it). The second gives comfy_kitchen's fused RMS-norm + RoPE op, used by Anima, a vulkan version instead of its eight-pass fallback (Anima: 1.45 → 1.36 s/step; it computes in fp16, so images differ slightly, 32–44 dB from ROCm's against 36–43 without it). Neither affects the other models in the table.
+
+   If you use "int8 convrot" model files (MOSS-Image, some Anima and Krea 2 files), also copy `rdna2/comfyui_nodes/vulkan_int8_unpack.py`. ComfyUI unpacks those weights again on every step, in four passes; this does it in one, with a kernel that only this branch has. At 1024², MOSS-Image with its 4-step LoRA went from 14.8 to 12.4 s an image and an int8 Anima Turbo file from 8.5 to 6.9 s (8 steps). The unpacked weights are exact, where the four passes left about 0.1% of the values one or two fp16 steps off, so images differ slightly.
 4. Start ComfyUI normally (`python main.py`). The log should say `Device: vulkan:0 AMD Radeon RX 6900 XT (RADV NAVI21)`.
 
 The first run of each model is slow while kernels are tuned. Results are cached in `~/.cache/torchvulkan`.
@@ -144,6 +148,8 @@ Warm runs at 1024², dequantized int8 on both sides, s/step:
 | Anima Turbo int8, CFG 1 | 1.12 | 2.71 | Anima base fp16: 0.70 / 2.68 |
 | Z-Image Turbo int8 | 2.78 | 2.33 | bf16: **1.80** / 2.25 |
 | Krea 2 Turbo int8 | 6.38 | 6.10 | Q4 GGUF: **5.12** / 6.28 |
+
+These runs are from before `vulkan_int8_unpack.py` (ComfyUI step 3 above), which makes the unpacking about 5–6 times faster. On the current version it takes Anima Turbo int8 from 0.93 to 0.71 s/step and MOSS-Image with its 4-step LoRA from 2.21 to 1.82. The Z-Image and Krea 2 int8 files haven't been timed with it.
 
 On RDNA2, int8 saves memory, not time: dequantizing every step costs up to ~60% on Vulkan, and nothing is gained on ROCm. For Krea 2, the GGUF is faster on both. Z-Image is the one model here where ROCm finishes a whole image first (19.0 s vs 26.7 s for 8 steps, bf16): Vulkan's steps are faster, but its text-encoder, loading and VAE time outweigh them at 8 steps. The images match across backends (Z-Image 43 dB, Krea 2 24 dB, same picture). One SDXL int8 checkpoint gave black images (fp16) or noise (fp32) on both backends. Its scales look per-row but aren't marked as such, so it's probably the file, not the backend.
 
